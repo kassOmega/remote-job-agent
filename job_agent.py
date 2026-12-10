@@ -18,6 +18,50 @@ CONFIG = json.loads(Path("config.json").read_text(encoding="utf-8"))
 COMPANIES = json.loads(Path("companies.json").read_text(encoding="utf-8"))
 SEEN_FILE = Path("seen_jobs.json")
 APPLIED_FILE = Path("applied_log.json")
+def _fallback_cv_profile(pdf_bytes: bytes, full_name: str = "", email: str = "") -> dict:
+    raw_text = ""
+    try:
+        import io
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        raw_text = "\n".join((page.extract_text() or "") for page in reader.pages)
+    except Exception:
+        pass
+    if not raw_text.strip():
+        try:
+            import subprocess, tempfile
+            with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
+                tmp.write(pdf_bytes)
+                tmp.flush()
+                res = subprocess.run(["pdftotext", tmp.name, "-"], capture_output=True, text=True, timeout=10)
+                if res.returncode == 0:
+                    raw_text = res.stdout
+        except Exception:
+            pass
+
+    haystack = f"{raw_text}\n{full_name}\n{email}".lower()
+    known_skills = [
+        "TypeScript", "JavaScript", "React", "Next.js", "Node.js", "NestJS",
+        "Express", "Python", "FastAPI", "PostgreSQL", "MongoDB", "Prisma",
+        "TypeORM", "Tailwind CSS", "Docker", "AWS", "Git", "REST APIs",
+        "GraphQL", "Playwright", "Linux", "Full-Stack", "Frontend", "Backend"
+    ]
+    skills = [s for s in known_skills if s.lower() in haystack]
+    if not skills:
+        skills = ["Full-Stack Development", "TypeScript", "React", "Node.js", "PostgreSQL"]
+
+    summary_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    summary = " ".join(summary_lines[:6])[:500] if summary_lines else (
+        f"Experienced software engineer ({full_name or email}) focused on full-stack web development and scalable systems."
+    )
+    return {
+        "candidate_name": full_name or "Candidate",
+        "headline": "Senior Full-Stack Software Engineer",
+        "skills": skills[:15],
+        "summary": summary,
+    }
+
+
 def _call_gemini_json(prompt: str, schema_cls, api_key: str = "", pdf_bytes: bytes | None = None, model: str = "gemini-3.5-flash-lite"):
     import base64
     import os
@@ -607,6 +651,11 @@ def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = 
         "2) Extract 10-25 lowercase technical skill/role keywords (frameworks, languages, cloud tools, domain terms) "
         f"for candidate {profile.get('full_name', '')} located in {profile.get('location', 'Remote')}."
     )
-    parsed = _call_gemini_json(prompt, ExtractedCVProfile, api_key=api_key, pdf_bytes=pdf_bytes)
+    try:
+        parsed = _call_gemini_json(prompt, ExtractedCVProfile, api_key=api_key, pdf_bytes=pdf_bytes)
+    except Exception as exc:
+        fb = _fallback_cv_profile(pdf_bytes)
+        fb["summary"] = f"{fb['summary']} (Local fallback used; AI note: {str(exc)[:120]})"
+        return fb
     skills = [s.strip().lower() for s in parsed.skills if s.strip()]
     return parsed.summary.strip(), skills
