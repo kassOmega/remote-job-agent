@@ -1090,15 +1090,16 @@ def index():
     }
 
     function addKeywordFromDraft() {
-      const inp = document.getElementById('inKeywordDraft');
-      if (!inp) return;
-      const parts = inp.value.split(/[,\n]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
-      for (const p of parts) {
-        if (!draftKeywords.includes(p)) draftKeywords.push(p);
-      }
-      inp.value = '';
-      renderKeywordEditor();
-    }
+   const inp = document.getElementById('inKeywordDraft');
+   if (!inp) return;
+   const parts = inp.value.split(/[,
+]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+   for (const part of parts) {
+     if (!draftKeywords.includes(part)) draftKeywords.push(part);
+   }
+   inp.value = '';
+   renderKeywordEditor();
+ }
 
     function removeKeywordAt(idx) {
       draftKeywords.splice(idx, 1);
