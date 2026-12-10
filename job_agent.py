@@ -18,7 +18,7 @@ CONFIG = json.loads(Path("config.json").read_text(encoding="utf-8"))
 COMPANIES = json.loads(Path("companies.json").read_text(encoding="utf-8"))
 SEEN_FILE = Path("seen_jobs.json")
 APPLIED_FILE = Path("applied_log.json")
-def _fallback_cv_profile(pdf_bytes: bytes, full_name: str = "", email: str = "") -> dict:
+def _fallback_cv_profile(pdf_bytes: bytes, full_name: str = "", email: str = "") -> tuple[str, str, list[str], str]:
     raw_text = ""
     try:
         import io
@@ -54,12 +54,12 @@ def _fallback_cv_profile(pdf_bytes: bytes, full_name: str = "", email: str = "")
     summary = " ".join(summary_lines[:6])[:500] if summary_lines else (
         f"Experienced software engineer ({full_name or email}) focused on full-stack web development and scalable systems."
     )
-    return {
-        "candidate_name": full_name or "Candidate",
-        "headline": "Senior Full-Stack Software Engineer",
-        "skills": skills[:15],
-        "summary": summary,
-    }
+    return (
+        full_name or "Candidate",
+        "Senior Full-Stack Software Engineer",
+        skills[:15],
+        summary,
+    )
 
 
 def _call_gemini_json(prompt: str, schema_cls, api_key: str = "", pdf_bytes: bytes | None = None, model: str = "gemini-3.5-flash-lite"):
@@ -653,9 +653,14 @@ def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = 
     )
     try:
         parsed = _call_gemini_json(prompt, ExtractedCVProfile, api_key=api_key, pdf_bytes=pdf_bytes)
+        return (
+            parsed.candidate_name,
+            parsed.headline,
+            parsed.skills,
+            parsed.summary,
+        )
     except Exception as exc:
-        fb = _fallback_cv_profile(pdf_bytes)
-        fb["summary"] = f"{fb['summary']} (Local fallback used; AI note: {str(exc)[:120]})"
-        return fb
+        name, headline, skills, summary = _fallback_cv_profile(pdf_bytes)
+        return (name, headline, skills, f"{summary} (Local fallback: {str(exc)[:100]})")
     skills = [s.strip().lower() for s in parsed.skills if s.strip()]
     return parsed.summary.strip(), skills
