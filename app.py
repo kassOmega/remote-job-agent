@@ -422,6 +422,79 @@ def update_status(request: Request, job_id: int, payload: StatusUpdate):
     return {"ok": True}
 
 
+@app.get("/apply/{job_id}", response_class=HTMLResponse)
+def apply_job_page(request: Request, job_id: int, email: str = "", db: str = ""):
+    db_url, _, hdr_email = resolve_context(request)
+    effective_db = db.strip() or db_url
+    effective_email = (email.strip() or hdr_email).lower()
+    if not effective_email:
+        raise HTTPException(status_code=400, detail="Missing user email for application.")
+    init_db(effective_db)
+    user = get_user_by_email(effective_db, effective_email)
+    if not user:
+        raise HTTPException(status_code=404, detail="User profile not found.")
+    with DBWrapper(effective_db) as db_conn:
+        row = db_conn.execute("SELECT * FROM jobs WHERE id = ? AND user_id = ?", (job_id, user["id"])).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        job = dict(row)
+
+    has_cv = bool(user.get("cv_pdf_b64"))
+    cv_name = user.get("cv_filename") or "Candidate_CV.pdf"
+    q_params = f"email={effective_email}" + (f"&db={effective_db}" if effective_db else "")
+    cv_download_url = f"/api/cv/download?{q_params}"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Apply — {job["title"]}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen font-sans p-5">
+  <div class="max-w-2xl mx-auto bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-5">
+    <div class="flex items-center justify-between gap-2">
+      <a href="/" class="text-xs text-emerald-400 hover:underline">← Back to Job Queue</a>
+      <span class="text-xs text-slate-400">{user["email"]}</span>
+    </div>
+    <div>
+      <h1 class="text-xl font-bold text-white">{job["title"]}</h1>
+      <p class="text-xs text-slate-400 mt-1">{job["company"]} • {job.get("location") or "Remote"}</p>
+    </div>
+    <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
+      <div class="text-xs font-semibold text-emerald-400">Your Uploaded CV Attachment</div>
+      {"<p class='text-xs text-slate-200'>Ready to attach: <strong>" + cv_name + "</strong></p><a id='cvLink' href='" + cv_download_url + "' download='" + cv_name + "' class='inline-block mt-1 bg-slate-800 hover:bg-slate-700 text-xs text-emerald-300 px-3 py-1.5 rounded-lg border border-slate-700'>Download Your CV (" + cv_name + ")</a>" if has_cv else "<p class='text-xs text-amber-300'>No CV PDF uploaded yet. Go to Profile & CV to upload your PDF.</p>"}
+    </div>
+    <div class="flex flex-wrap gap-3">
+      <a id="continueApplyBtn" href="{job["link"]}" target="_blank" rel="noopener noreferrer"
+        class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs px-4 py-2.5 rounded-xl">
+        Open Application Form & Attach CV ↗
+      </a>
+      <button type="button" onclick="markApplied()"
+        class="bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs px-4 py-2.5 rounded-xl">
+        Mark as Applied
+      </button>
+    </div>
+  </div>
+  <script>
+    async function markApplied() {{
+      await fetch("/api/jobs/{job_id}/status", {{
+        method: "PATCH",
+        headers: {{
+          "Content-Type": "application/json",
+          "X-User-Email": "{effective_email}",
+          "X-Database-Url": "{effective_db}",
+        }},
+        body: JSON.stringify({{ status: "applied" }})
+      }});
+      window.location.href = "/";
+    }}
+  </script>
+</body>
+</html>"""
+
+
 @app.post("/api/jobs/{job_id}/autofill")
 async def trigger_autofill(request: Request, job_id: int):
     if IS_CLOUD:
@@ -620,11 +693,13 @@ async def _run_background_scan(db_url: str, gemini_key: str, user: dict):
                 db.execute("INSERT OR IGNORE INTO seen_urls (user_id, link) VALUES (?, ?)", (user_id, link))
 
         for cand in new_candidates:
+            skill_hint = f"Target Skills & Keywords: {', '.join(user_skills)}" if user_skills else ""
+            enriched_cv = f"{user.get('cv_summary', '')}\n{skill_hint}".strip()
             ev = await asyncio.to_thread(
                 job_agent.evaluate_job,
                 cand["title"],
                 cand.get("description", ""),
-                user.get("cv_summary", ""),
+                enriched_cv,
                 user.get("location", ""),
                 user.get("full_name", ""),
                 gemini_key,
@@ -863,7 +938,16 @@ def index():
             <div class="bg-slate-950 border border-slate-800 rounded-xl p-4">
 <label class="block text-xs font-semibold text-slate-200 mb-1">Job Search Keywords (Comma-separated)</label>
               <p class="text-[11px] text-slate-400 mb-2">Enter roles, frameworks, or skills to filter and match remote jobs directly.</p>
-              <input type="text" id="inKeywords" name="keywords" placeholder="e.g. full-stack, react, next.js, typescript, node.js, python"
+              <div class="flex flex-wrap gap-2 mb-2">
+                <input type="text" id="inKeywordDraft" placeholder="Type a skill or keyword & press Enter or Add..."
+                  class="flex-1 min-w-[200px] bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                <button type="button" onclick="addKeywordFromDraft()"
+                  class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-3.5 py-2 rounded-xl">
+                  + Add Keyword
+                </button>
+              </div>
+              <div id="keywordTags" class="flex flex-wrap gap-1.5 mb-3"></div>
+              <input type="hidden" id="inKeywords" name="keywords" value="" />
                 class="mb-4 w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
 
               <label class="block text-xs font-semibold text-slate-200 mb-1">Upload Your CV (PDF, Stored for Applications)</label>
@@ -1013,7 +1097,8 @@ def index():
       document.getElementById('inLinkedin').value = profile.linkedin || '';
       document.getElementById('inGithub').value = profile.github || '';
       document.getElementById('inPortfolio').value = profile.portfolio || '';
-      document.getElementById('inKeywords').value = (profile.skills || []).join(', ');
+      draftKeywords = [...(profile.skills || [])];
+      renderKeywordEditor();
       document.getElementById('inCvSummary').value = profile.cv_summary || '';
       document.getElementById('inBackendUrl').value = backendUrl;
       document.getElementById('inDbUrl').value = dbUrl;
@@ -1136,9 +1221,11 @@ def index():
       const skillsBar = document.getElementById('skillsBar');
       const skillsList = document.getElementById('skillsList');
       if (profile.skills && profile.skills.length) {
-        skillsList.innerHTML = profile.skills.slice(0, 14).map(s =>
-          `<span class="text-[11px] bg-slate-800 text-slate-200 px-2 py-0.5 rounded-md border border-slate-700">${escapeHtml(s)}</span>`
-        ).join('');
+        skillsList.innerHTML = profile.skills.map(s => {
+          const isSel = activeKeywordFilter === s;
+          return `<button type="button" onclick="toggleKeywordFilter('${escapeHtml(s).replace(/'/g, "\\'")}')"
+            class="text-[11px] px-2.5 py-0.5 rounded-md border transition cursor-pointer ${isSel ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'}">${escapeHtml(s)}</button>`;
+        }).join('');
         skillsBar.classList.remove('hidden');
       } else {
         skillsBar.classList.add('hidden');
@@ -1178,18 +1265,21 @@ def index():
       if (res.status === 401) { signOut(); return; }
       const data = await res.json();
       const list = document.getElementById('jobsList');
-      document.getElementById('statsLabel').textContent = `${data.jobs.length} role(s) matched to your CV`;
+      const filteredJobs = activeKeywordFilter
+        ? data.jobs.filter(j => `${j.title} ${j.company} ${j.matching_skills} ${j.outreach_hook}`.toLowerCase().includes(activeKeywordFilter.toLowerCase()))
+        : data.jobs;
+      document.getElementById('statsLabel').textContent = `${filteredJobs.length} role(s) matched to your CV`;
 
       const scanBtn = document.getElementById('scanBtn');
       scanBtn.textContent = data.scan_running ? 'Scanning...' : 'Scan Now';
       scanBtn.disabled = data.scan_running;
 
-      if (!data.jobs.length) {
+      if (!filteredJobs.length) {
         list.innerHTML = `<div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">No roles in your queue yet. Tap <strong class="text-emerald-400">Scan Now</strong> to fetch and score remote jobs tailored specifically to your CV skills!</div>`;
         return;
       }
 
-      list.innerHTML = data.jobs.map(j => `
+      list.innerHTML = filteredJobs.map(j => `
         <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 sm:p-5 flex flex-col gap-3">
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -1206,9 +1296,9 @@ def index():
                   Auto-Fill in Chrome
                 </button>
               ` : ''}
-              <a href="${j.link}" target="_blank" class="${profile.is_cloud ? 'bg-emerald-500 text-slate-950 font-semibold' : 'bg-slate-800 text-slate-200'} text-xs px-3.5 py-2 rounded-lg">
-                Apply Link ↗
-              </a>
+              <button type="button" onclick="openApplyRoute(${j.id})" class="${profile.is_cloud ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'} text-xs px-3.5 py-2 rounded-lg">
+                Apply & Attach CV ↗
+              </button>
               ${j.status !== 'applied' ? `<button onclick="markStatus(${j.id}, 'applied')" class="bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs px-3 py-2 rounded-lg">Mark Applied</button>` : ''}
               ${j.status === 'new' ? `<button onclick="markStatus(${j.id}, 'skipped')" class="bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 text-xs px-3 py-2 rounded-lg">Skip</button>` : ''}
             </div>
@@ -1234,7 +1324,7 @@ def index():
           ` : ''}
         </div>
       `).join('');
-      window._jobsMap = Object.fromEntries(data.jobs.map(j => [j.id, j]));
+      window._jobsMap = Object.fromEntries(filteredJobs.map(j => [j.id, j]));
     }
 
     function escapeHtml(str) {
@@ -1271,6 +1361,65 @@ def index():
       showToast(data.message);
       loadJobs();
     }
+
+    let activeKeywordFilter = '';
+    let draftKeywords = [];
+
+    function renderKeywordEditor() {
+      const box = document.getElementById('keywordTags');
+      const hidden = document.getElementById('inKeywords');
+      if (!box || !hidden) return;
+      hidden.value = draftKeywords.join(', ');
+      if (!draftKeywords.length) {
+        box.innerHTML = '<span class="text-[11px] text-slate-500">No keywords added yet. Add skills/roles like React, TypeScript, Node.js, Python.</span>';
+        return;
+      }
+      box.innerHTML = draftKeywords.map((kw, idx) =>
+        `<button type="button" onclick="removeKeywordAt(${idx})" title="Click to remove"
+          class="inline-flex items-center gap-1 text-[11px] bg-slate-800 hover:bg-rose-950 text-emerald-300 hover:text-rose-200 px-2.5 py-1 rounded-full border border-slate-700 transition">
+          <span>${escapeHtml(kw)}</span><span class="font-bold">×</span>
+        </button>`
+      ).join('');
+    }
+
+    function addKeywordFromDraft() {
+      const inp = document.getElementById('inKeywordDraft');
+      if (!inp) return;
+      const parts = inp.value.split(/[,\n]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      for (const p of parts) {
+        if (!draftKeywords.includes(p)) draftKeywords.push(p);
+      }
+      inp.value = '';
+      renderKeywordEditor();
+    }
+
+    function removeKeywordAt(idx) {
+      draftKeywords.splice(idx, 1);
+      renderKeywordEditor();
+    }
+
+    function toggleKeywordFilter(kw) {
+      activeKeywordFilter = (activeKeywordFilter === kw) ? '' : kw;
+      loadJobs();
+    }
+
+    function openApplyRoute(jobId) {
+      const { userEmail, dbUrl } = getCreds();
+      const params = new URLSearchParams();
+      if (userEmail) params.set('email', userEmail);
+      if (dbUrl) params.set('db', dbUrl);
+      if (!profile.is_cloud) {
+        autoFill(jobId);
+      }
+      window.open(apiUrl(`/apply/${jobId}?${params.toString()}`), '_blank');
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target && e.target.id === 'inKeywordDraft' && (e.key === 'Enter' || e.key === ',')) {
+        e.preventDefault();
+        addKeywordFromDraft();
+      }
+    });
 
     initApp();
   </script>

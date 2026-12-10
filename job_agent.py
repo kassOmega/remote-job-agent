@@ -195,11 +195,17 @@ def save_json_set(path: Path, data: set[str]) -> None:
 
 
 def passes_local_filter(title: str, location: str, description: str, custom_skills: list[str] | None = None) -> bool:
-    blob = f"{title} {location} {description}".lower()
-    keywords = {s.lower().strip() for s in custom_skills if s and len(s.strip()) >= 2} if custom_skills else STACK_KEYWORDS
-    if not any(kw in blob for kw in keywords):
-        return False
-    if OBVIOUS_LOCAL_ONLY_RE.search(f"{title} {location} {description[:1000]}"):
+    title_loc_blob = f"{title} {location}".lower()
+    full_blob = f"{title} {location} {description}".lower()
+    keywords = [s.lower().strip() for s in (custom_skills or []) if s and len(s.strip()) >= 2]
+    if keywords:
+        matched = [kw for kw in keywords if re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", full_blob) or kw in full_blob]
+        if not matched:
+            return False
+    else:
+        if not any(kw in full_blob for kw in STACK_KEYWORDS):
+            return False
+    if OBVIOUS_LOCAL_ONLY_RE.search(f"{title_loc_blob} {description[:1000]}"):
         return False
     return True
 
