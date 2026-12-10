@@ -707,10 +707,12 @@ def index(session_token: Optional[str] = Cookie(default=None)):
     }
 
     function escapeHtml(str) {
-      return (str || '').replace(/[&<>"']/g, m => ({'&':'&','<':'<','>':'>','"':'"',"'":'''}[m]));
-    }
+  const d = document.createElement("div");
+  d.textContent = str || "";
+  return d.innerHTML;
+}
 
-    function copyField(id, field, label) {
+function copyField(id, field, label) {
       const val = window._jobsMap[id]?.[field] || '';
       navigator.clipboard.writeText(val);
       showToast(`${label} copied!`);
