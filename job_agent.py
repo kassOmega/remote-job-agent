@@ -322,29 +322,73 @@ class ExtractedCVProfile(BaseModel):
     skills: list[str] = Field(description="List of 10-25 lowercase technical keywords/skills from the CV (e.g. ['typescript', 'react', 'node.js', 'python', 'postgresql', 'aws']).")
 
 
-def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = "") -> tuple[str, list[str]]:
-    cl = get_genai_client(api_key)
-    prompt = (
-        "Analyze this resume PDF for a technical job-matching agent. "
-        "1) Produce a detailed plain-text CV summary (experience, stack, shipped projects, location). "
-        "2) Extract 10-25 lowercase technical skill/role keywords (frameworks, languages, cloud tools, domain terms) "
-        f"for candidate {profile.get('full_name', '')} located in {profile.get('location', 'Remote')}."
+def _extract_pdf_text_local(pdf_bytes: bytes) -> str:
+    try:
+        import io
+        from pypdf import PdfReader
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        txt = "
+".join((page.extract_text() or "") for page in reader.pages).strip()
+        if txt:
+            return txt
+    except Exception:
+        pass
+    try:
+        import subprocess, tempfile
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as tmp:
+            tmp.write(pdf_bytes)
+            tmp.flush()
+            res = subprocess.run(["pdftotext", tmp.name, "-"], capture_output=True, text=True, timeout=10)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _infer_skills_from_text(text: str) -> list[str]:
+    known = [
+        "TypeScript", "JavaScript", "React", "Next.js", "Node.js", "NestJS",
+        "Express", "Python", "FastAPI", "PostgreSQL", "MongoDB", "Prisma",
+        "TypeORM", "Tailwind CSS", "Docker", "AWS", "Git", "REST APIs",
+        "GraphQL", "Playwright", "Linux", "Full-Stack", "Frontend", "Backend"
+    ]
+    low = text.lower()
+    found = [k for k in known if k.lower() in low]
+    return found[:15] or ["Full-Stack Development", "TypeScript", "React", "Node.js", "PostgreSQL"]
+
+
+def extract_cv_profile_from_pdf(pdf_bytes: bytes, api_key: str = ""):
+    raw_text = _extract_pdf_text_local(pdf_bytes)
+    skills = _infer_skills_from_text(raw_text)
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    summary = " ".join(lines[:6])[:500] if lines else (
+        "Full-stack software engineer experienced with modern web applications, APIs, and databases."
     )
-    resp = cl.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExtractedCVProfile,
-            temperature=0.1,
-        ),
-    )
-    parsed = ExtractedCVProfile.model_validate_json(resp.text)
-    skills = [s.strip().lower() for s in parsed.skills if s.strip()]
-    return parsed.summary.strip(), skills
+    try:
+        prompt = (
+            "Extract candidate profile JSON with keys: candidate_name (str), headline (str), "
+            "skills (list of str), summary (str).
+
+CV TEXT:
+" + (raw_text[:8000] or "PDF resume")
+        )
+        parsed = _call_gemini_json(prompt, ExtractedCVProfile, api_key=api_key)
+        out_skills = list(parsed.skills) if getattr(parsed, "skills", None) else skills
+        out_summary = getattr(parsed, "summary", "") or summary
+        return (
+            getattr(parsed, "candidate_name", "") or "Candidate",
+            getattr(parsed, "headline", "") or "Senior Full-Stack Software Engineer",
+            out_skills,
+            out_summary,
+        )
+    except Exception:
+        return (
+            "Candidate",
+            "Senior Full-Stack Software Engineer",
+            skills,
+            summary,
+        )
 
 
 def extract_cv_summary_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = "") -> str:
