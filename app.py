@@ -150,6 +150,14 @@ def init_db(db_url: str = "") -> None:
                 """
             )
 
+        for col_sql in (
+            "ALTER TABLE users ADD COLUMN telegram_bot_token TEXT",
+            "ALTER TABLE users ADD COLUMN telegram_chat_id TEXT",
+        ):
+            try:
+                db.execute(col_sql)
+            except Exception:
+                pass
 
 def get_user_by_email(db_url: str, email: str) -> Optional[dict]:
     if not email:
@@ -650,6 +658,57 @@ def update_profile_keywords(request: Request, payload: dict):
     return {"ok": True, "skills": deduped}
 
 
+def send_telegram_message(bot_token: str, chat_id: str, text: str) -> tuple[bool, str]:
+    token = (bot_token or "").strip()
+    cid = (chat_id or "").strip()
+    if not token or not cid:
+        return False, "Telegram Bot Token and Chat ID are required."
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": cid,
+                "text": text[:4096],
+                "disable_web_page_preview": False,
+            },
+            timeout=15,
+        )
+        data = resp.json() if resp.content else {}
+        if resp.status_code == 200 and data.get("ok"):
+            return True, "Telegram message sent!"
+        return False, data.get("description") or f"Telegram API HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+@app.post("/api/telegram/test")
+async def test_telegram_delivery(request: Request):
+    db_url, _, email = resolve_context(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    init_db(db_url)
+    user = get_user_by_email(db_url, email)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    token = (body.get("telegram_bot_token") or user.get("telegram_bot_token") or "").strip()
+    chat_id = (body.get("telegram_chat_id") or user.get("telegram_chat_id") or "").strip()
+    ok, msg = send_telegram_message(
+        token,
+        chat_id,
+        f"✅ Remote Job Agent connected for {user.get('full_name') or user['email']}! Job matches, cover letters, and tips will arrive here.",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "message": msg}
+
+
 @app.post("/api/scan")
 async def start_scan(request: Request):
     db_url, gemini_key, user_email = resolve_context(request)
@@ -1019,6 +1078,25 @@ def index():
                   <input type="password" id="inGeminiKey" name="gemini_api_key" placeholder="AIzaSy..."
                     class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
                 </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-300 mb-1">Telegram Bot Token (Optional)</label>
+                  <input type="password" id="inTelegramToken" name="telegram_bot_token" placeholder="123456:ABC-DEF..."
+                    class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-300 mb-1">Telegram Chat ID (Optional)</label>
+                  <input type="text" id="inTelegramChatId" name="telegram_chat_id" placeholder="e.g. 987654321 or @channel"
+                    class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] text-slate-400">Get a token from <strong>@BotFather</strong> and your Chat ID from <strong>@userinfobot</strong> on Telegram.</span>
+                <button type="button" onclick="testTelegramFromForm()"
+                  class="shrink-0 bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs font-medium px-3 py-1.5 rounded-lg">
+                  Test Telegram
+                </button>
+              </div>
               </div>
             </details>
 
@@ -1186,6 +1264,22 @@ def index():
       document.getElementById('setupError').classList.add('hidden');
     }
 
+    async function testTelegramFromForm() {
+      const token = document.getElementById('inTelegramToken')?.value.trim() || '';
+      const chatId = document.getElementById('inTelegramChatId')?.value.trim() || '';
+      const res = await fetch(apiUrl('/api/telegram/test'), {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ telegram_bot_token: token, telegram_chat_id: chatId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.detail || 'Telegram test failed');
+        return;
+      }
+      showToast(data.message || 'Test message sent to Telegram!');
+    }
+
     function openSetup(canCancel = false) {
       document.getElementById('dashboardView').classList.add('hidden');
       document.getElementById('setupWizard').classList.remove('hidden');
@@ -1206,6 +1300,8 @@ def index():
       document.getElementById('inBackendUrl').value = backendUrl;
       document.getElementById('inDbUrl').value = dbUrl;
       document.getElementById('inGeminiKey').value = geminiKey;
+      document.getElementById('inTelegramToken').value = profile.telegram_bot_token || '';
+      document.getElementById('inTelegramChatId').value = profile.telegram_chat_id || '';
 
       const cvNote = document.getElementById('existingCvNote');
       if (profile.cv_filename) {
