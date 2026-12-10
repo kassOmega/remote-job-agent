@@ -254,6 +254,7 @@ async def save_setup(
     portfolio: str = Form(default=""),
     database_url: str = Form(default=""),
     gemini_api_key: str = Form(default=""),
+    keywords: str = Form(default=""),
     cv_summary: str = Form(default=""),
     cv_file: Optional[UploadFile] = File(default=None),
 ):
@@ -268,8 +269,6 @@ async def save_setup(
         raise HTTPException(status_code=400, detail="Full Name is required.")
     if IS_CLOUD and not db_url:
         raise HTTPException(status_code=400, detail="Backend Database URL is required.")
-    if not gem_key:
-        raise HTTPException(status_code=400, detail="Gemini API Key is required.")
 
     try:
         init_db(db_url)
@@ -277,15 +276,8 @@ async def save_setup(
         raise HTTPException(status_code=400, detail=f"Could not connect to database: {exc}")
 
     existing = get_user_by_email(db_url, clean_email)
-    extracted_summary = cv_summary.strip()
-    extracted_skills: list[str] = json.loads(existing["skills_json"]) if existing and existing.get("skills_json") else []
     pdf_b64 = existing.get("cv_pdf_b64", "") if existing else ""
     pdf_name = existing.get("cv_filename", "") if existing else ""
-
-    profile_meta = {
-        "full_name": full_name.strip(),
-        "location": location.strip() or "Remote",
-    }
 
     if cv_file and cv_file.filename:
         if not cv_file.filename.lower().endswith(".pdf"):
@@ -293,23 +285,29 @@ async def save_setup(
         pdf_bytes = await cv_file.read()
         pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
         pdf_name = cv_file.filename
-        try:
-            ai_summary, ai_skills = await asyncio.to_thread(
-                job_agent.extract_cv_profile_from_pdf, pdf_bytes, profile_meta, gem_key
-            )
-            if not extracted_summary:
-                extracted_summary = ai_summary
-            if ai_skills:
-                extracted_skills = ai_skills
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Could not parse CV PDF with Gemini: {exc}")
 
-    final_summary = extracted_summary or (existing.get("cv_summary", "") if existing else "")
-    if not final_summary:
-        raise HTTPException(status_code=400, detail="Please upload your CV PDF so we can match jobs to your skills.")
+    parsed_keywords = [
+        kw.strip().lower()
+        for kw in re.split(r"[\n,]+", keywords or "")
+        if kw.strip()
+    ]
+    if parsed_keywords:
+        extracted_skills = list(dict.fromkeys(parsed_keywords))
+    elif existing and existing.get("skills_json"):
+        extracted_skills = json.loads(existing["skills_json"])
+    else:
+        extracted_skills = ["full-stack", "typescript", "react", "node.js", "python"]
 
-    if not extracted_skills:
-        extracted_skills = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9.+#-]{2,}", final_summary)[:20]]
+    manual_summary = cv_summary.strip()
+    if manual_summary:
+        final_summary = manual_summary
+    elif existing and existing.get("cv_summary"):
+        final_summary = existing["cv_summary"]
+    else:
+        final_summary = (
+            f"{full_name.strip()} based in {location.strip() or 'Remote'}. "
+            f"Target remote roles and keywords: {', '.join(extracted_skills)}."
+        )
 
     with DBWrapper(db_url) as db:
         if existing:
@@ -334,9 +332,7 @@ async def save_setup(
                     existing["id"],
                 ),
             )
-            user_id = existing["id"]
         else:
-            # Assign legacy user_id=1 rows to Kassahun's email if migrating first time
             row_count = dict(db.execute("SELECT COUNT(*) AS cnt FROM users").fetchone())["cnt"]
             if row_count == 0 and "kass" in clean_email:
                 db.execute(
@@ -390,7 +386,6 @@ async def save_setup(
         "gemini_api_key": gemini_api_key.strip(),
         "skills": extracted_skills,
     }
-
 
 @app.get("/api/jobs")
 def list_jobs(request: Request, status: Optional[str] = None, min_score: int = 0):
@@ -866,9 +861,14 @@ def index():
             </div>
 
             <div class="bg-slate-950 border border-slate-800 rounded-xl p-4">
-              <label class="block text-xs font-semibold text-slate-200 mb-1">Upload Your CV (PDF) <span class="text-rose-400">*</span></label>
-              <p class="text-[11px] text-slate-400 mb-2">AI extracts your tech stack and experience from this PDF to filter and score matching remote jobs.</p>
-              <input type="file" id="inCvFile" name="cv_file" accept=".pdf"
+<label class="block text-xs font-semibold text-slate-200 mb-1">Job Search Keywords (Comma-separated)</label>
+              <p class="text-[11px] text-slate-400 mb-2">Enter roles, frameworks, or skills to filter and match remote jobs directly.</p>
+              <input type="text" id="inKeywords" name="keywords" placeholder="e.g. full-stack, react, next.js, typescript, node.js, python"
+                class="mb-4 w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+
+              <label class="block text-xs font-semibold text-slate-200 mb-1">Upload Your CV (PDF, Stored for Applications)</label>
+              <p class="text-[11px] text-slate-400 mb-2">Saved on your profile for application auto-fill and download without PDF parsing.</p>
+                            <input type="file" id="inCvFile" name="cv_file" accept=".pdf"
                 class="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-500 file:text-slate-950 hover:file:bg-emerald-400 cursor-pointer" />
               <p id="existingCvNote" class="text-[11px] text-emerald-400 mt-1.5 hidden"></p>
               <details class="mt-3">
@@ -928,7 +928,7 @@ def index():
 
       <!-- Active CV Skills Pill Bar -->
       <div id="skillsBar" class="hidden bg-slate-900/50 border border-slate-800/80 rounded-xl px-3.5 py-2.5 mb-5 flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] font-semibold text-emerald-400 mr-1">Matching CV Skills:</span>
+        <span class="text-[11px] font-semibold text-emerald-400 mr-1">Search Keywords:</span>
         <div id="skillsList" class="flex flex-wrap gap-1.5"></div>
       </div>
 
@@ -1013,6 +1013,7 @@ def index():
       document.getElementById('inLinkedin').value = profile.linkedin || '';
       document.getElementById('inGithub').value = profile.github || '';
       document.getElementById('inPortfolio').value = profile.portfolio || '';
+      document.getElementById('inKeywords').value = (profile.skills || []).join(', ');
       document.getElementById('inCvSummary').value = profile.cv_summary || '';
       document.getElementById('inBackendUrl').value = backendUrl;
       document.getElementById('inDbUrl').value = dbUrl;
@@ -1077,7 +1078,7 @@ def index():
       const errBox = document.getElementById('setupError');
       errBox.classList.add('hidden');
       btn.disabled = true;
-      btn.textContent = 'Saving Profile & Extracting CV Skills...';
+      btn.textContent = 'Saving Profile & Keywords...';
 
       try {
         const customBackend = document.getElementById('inBackendUrl').value.trim().replace(/\/$/, '');

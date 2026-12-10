@@ -643,24 +643,8 @@ class ExtractedCVProfile(BaseModel):
     skills: list[str] = Field(description="List of 10-25 lowercase technical keywords/skills from the CV (e.g. ['typescript', 'react', 'node.js', 'python', 'postgresql', 'aws']).")
 
 
-def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = "") -> tuple[str, list[str]]:
-    cl = get_genai_client(api_key)
-    prompt = (
-        "Analyze this resume PDF for a technical job-matching agent. "
-        "1) Produce a detailed plain-text CV summary (experience, stack, shipped projects, location). "
-        "2) Extract 10-25 lowercase technical skill/role keywords (frameworks, languages, cloud tools, domain terms) "
-        f"for candidate {profile.get('full_name', '')} located in {profile.get('location', 'Remote')}."
-    )
-    try:
-        parsed = _call_gemini_json(prompt, ExtractedCVProfile, api_key=api_key, pdf_bytes=pdf_bytes)
-        return (
-            parsed.candidate_name,
-            parsed.headline,
-            parsed.skills,
-            parsed.summary,
-        )
-    except Exception as exc:
-        name, headline, skills, summary = _fallback_cv_profile(pdf_bytes)
-        return (name, headline, skills, f"{summary} (Local fallback: {str(exc)[:100]})")
-    skills = [s.strip().lower() for s in parsed.skills if s.strip()]
-    return parsed.summary.strip(), skills
+def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict | None = None, api_key: str = "") -> tuple[str, list[str]]:
+    """CV PDF parsing disabled; profile keywords are supplied directly by the user."""
+    prof = profile or {}
+    fallback_summary = f"{prof.get('full_name', 'Candidate')} ({prof.get('location', 'Remote')})"
+    return fallback_summary, []
