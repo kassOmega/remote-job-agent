@@ -1039,6 +1039,8 @@ def index():
 
     let currentStatus = 'new';
     let profile = {};
+    let activeKeywordFilter = '';
+    let draftKeywords = [];
 
     function getCreds() {
       return {
@@ -1069,6 +1071,51 @@ def index():
       t.classList.remove('hidden');
       setTimeout(() => t.classList.add('hidden'), 3200);
     }
+
+    function renderKeywordEditor() {
+      const box = document.getElementById('keywordTags');
+      const hidden = document.getElementById('inKeywords');
+      if (!box || !hidden) return;
+      hidden.value = draftKeywords.join(', ');
+      if (!draftKeywords.length) {
+        box.innerHTML = '<span class="text-[11px] text-slate-500">No keywords added yet. Add skills or roles like React, TypeScript, Node.js, Python.</span>';
+        return;
+      }
+      box.innerHTML = draftKeywords.map((kw, idx) =>
+        `<button type="button" onclick="removeKeywordAt(${idx})" title="Click to remove"
+          class="inline-flex items-center gap-1 text-[11px] bg-slate-800 hover:bg-rose-950 text-emerald-300 hover:text-rose-200 px-2.5 py-1 rounded-full border border-slate-700 transition">
+          <span>${escapeHtml(kw)}</span><span class="font-bold">×</span>
+        </button>`
+      ).join('');
+    }
+
+    function addKeywordFromDraft() {
+      const inp = document.getElementById('inKeywordDraft');
+      if (!inp) return;
+      const parts = inp.value.split(/[,\n]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      for (const p of parts) {
+        if (!draftKeywords.includes(p)) draftKeywords.push(p);
+      }
+      inp.value = '';
+      renderKeywordEditor();
+    }
+
+    function removeKeywordAt(idx) {
+      draftKeywords.splice(idx, 1);
+      renderKeywordEditor();
+    }
+
+    function toggleKeywordFilter(kw) {
+      activeKeywordFilter = (activeKeywordFilter === kw) ? '' : kw;
+      loadJobs();
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target && e.target.id === 'inKeywordDraft' && (e.key === 'Enter' || e.key === ',')) {
+        e.preventDefault();
+        addKeywordFromDraft();
+      }
+    });
 
     function switchAuthTab(mode) {
       const isNew = mode === 'new';
@@ -1121,6 +1168,7 @@ def index():
     function signOut() {
       localStorage.removeItem('rja_user_email');
       profile = {};
+      activeKeywordFilter = '';
       document.getElementById('headerActions').classList.add('hidden');
       document.getElementById('appTitle').textContent = 'Remote Job Agent';
       document.getElementById('subTitle').textContent = 'Personalized AI Remote Job Pipeline';
@@ -1159,6 +1207,9 @@ def index():
 
     async function submitSetup(e) {
       e.preventDefault();
+      addKeywordFromDraft();
+      renderKeywordEditor();
+
       const btn = document.getElementById('saveSetupBtn');
       const errBox = document.getElementById('setupError');
       errBox.classList.add('hidden');
@@ -1182,7 +1233,7 @@ def index():
         localStorage.setItem('rja_user_email', data.email);
         if (data.database_url) localStorage.setItem('rja_database_url', data.database_url);
         if (data.gemini_api_key) localStorage.setItem('rja_gemini_api_key', data.gemini_api_key);
-        showToast('Profile & CV saved! Filtering jobs for your skills...');
+        showToast('Profile & keywords saved!');
         await initApp();
       } catch (err) {
         errBox.textContent = err.message;
@@ -1194,45 +1245,56 @@ def index():
     }
 
     async function initApp() {
-      const res = await fetch(apiUrl('/api/profile'), { headers: apiHeaders() });
-      profile = await res.json();
-      document.getElementById('dbBadge').textContent = profile.db_mode || 'Setup Needed';
+      try {
+        const res = await fetch(apiUrl('/api/profile'), { headers: apiHeaders() });
+        profile = await res.json();
+        document.getElementById('dbBadge').textContent = profile.db_mode || 'Setup Needed';
 
-      if (!profile.has_server_db && !getCreds().dbUrl) {
-        document.getElementById('dbConnectedNote').classList.add('hidden');
-        document.getElementById('advancedBackendBox').open = true;
-      }
-
-      if (!res.ok || !profile.authenticated) {
-        document.getElementById('headerActions').classList.add('hidden');
-        openSetup(false);
-        if (profile.error) {
-          const errBox = document.getElementById('setupError');
-          errBox.textContent = profile.error;
-          errBox.classList.remove('hidden');
+        if (!profile.has_server_db && !getCreds().dbUrl) {
+          const note = document.getElementById('dbConnectedNote');
+          const adv = document.getElementById('advancedBackendBox');
+          if (note) note.classList.add('hidden');
+          if (adv) adv.open = true;
         }
-        return;
+
+        if (!res.ok || !profile.authenticated) {
+          document.getElementById('headerActions').classList.add('hidden');
+          openSetup(false);
+          if (profile.error) {
+            const errBox = document.getElementById('setupError');
+            errBox.textContent = profile.error;
+            errBox.classList.remove('hidden');
+          }
+          return;
+        }
+
+        document.getElementById('appTitle').textContent = `${profile.full_name.split(' ')[0]}'s Job Agent`;
+        document.getElementById('subTitle').textContent = `Signed in as ${profile.email} • Filtered by your keywords`;
+        document.getElementById('headerActions').classList.remove('hidden');
+
+        const skillsBar = document.getElementById('skillsBar');
+        const skillsList = document.getElementById('skillsList');
+        if (profile.skills && profile.skills.length) {
+          skillsList.innerHTML = profile.skills.map(s => {
+            const isSel = activeKeywordFilter === s;
+            const safeAttr = encodeURIComponent(s);
+            return `<button type="button" onclick="toggleKeywordFilter(decodeURIComponent('${safeAttr}'))"
+              class="text-[11px] px-2.5 py-0.5 rounded-md border transition cursor-pointer ${isSel ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'}">${escapeHtml(s)}</button>`;
+          }).join('');
+          skillsBar.classList.remove('hidden');
+        } else {
+          skillsBar.classList.add('hidden');
+        }
+
+        closeSetup();
+        await loadJobs();
+      } catch (err) {
+        document.getElementById('dbBadge').textContent = 'Connection Error';
+        openSetup(false);
+        const errBox = document.getElementById('setupError');
+        errBox.textContent = `Could not reach server: ${err.message}`;
+        errBox.classList.remove('hidden');
       }
-
-      document.getElementById('appTitle').textContent = `${profile.full_name.split(' ')[0]}'s Job Agent`;
-      document.getElementById('subTitle').textContent = `Signed in as ${profile.email} • Filtered by your CV`;
-      document.getElementById('headerActions').classList.remove('hidden');
-
-      const skillsBar = document.getElementById('skillsBar');
-      const skillsList = document.getElementById('skillsList');
-      if (profile.skills && profile.skills.length) {
-        skillsList.innerHTML = profile.skills.map(s => {
-          const isSel = activeKeywordFilter === s;
-          return `<button type="button" onclick="toggleKeywordFilter('${escapeHtml(s).replace(/'/g, "\\'")}')"
-            class="text-[11px] px-2.5 py-0.5 rounded-md border transition cursor-pointer ${isSel ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'}">${escapeHtml(s)}</button>`;
-        }).join('');
-        skillsBar.classList.remove('hidden');
-      } else {
-        skillsBar.classList.add('hidden');
-      }
-
-      closeSetup();
-      await loadJobs();
     }
 
     function copyProfile(key, label) {
@@ -1247,6 +1309,17 @@ def index():
       if (userEmail) params.set('email', userEmail);
       if (dbUrl) params.set('db', dbUrl);
       window.open(apiUrl(`/api/cv/download?${params.toString()}`), '_blank');
+    }
+
+    function openApplyRoute(jobId) {
+      const { userEmail, dbUrl } = getCreds();
+      const params = new URLSearchParams();
+      if (userEmail) params.set('email', userEmail);
+      if (dbUrl) params.set('db', dbUrl);
+      if (!profile.is_cloud) {
+        autoFill(jobId);
+      }
+      window.open(apiUrl(`/apply/${jobId}?${params.toString()}`), '_blank');
     }
 
     function setFilter(status) {
@@ -1268,14 +1341,16 @@ def index():
       const filteredJobs = activeKeywordFilter
         ? data.jobs.filter(j => `${j.title} ${j.company} ${j.matching_skills} ${j.outreach_hook}`.toLowerCase().includes(activeKeywordFilter.toLowerCase()))
         : data.jobs;
-      document.getElementById('statsLabel').textContent = `${filteredJobs.length} role(s) matched to your CV`;
+
+      const filterNote = activeKeywordFilter ? ` for "${activeKeywordFilter}"` : '';
+      document.getElementById('statsLabel').textContent = `${filteredJobs.length} role(s) matched${filterNote}`;
 
       const scanBtn = document.getElementById('scanBtn');
       scanBtn.textContent = data.scan_running ? 'Scanning...' : 'Scan Now';
       scanBtn.disabled = data.scan_running;
 
       if (!filteredJobs.length) {
-        list.innerHTML = `<div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">No roles in your queue yet. Tap <strong class="text-emerald-400">Scan Now</strong> to fetch and score remote jobs tailored specifically to your CV skills!</div>`;
+        list.innerHTML = `<div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">No roles in your queue yet. Tap <strong class="text-emerald-400">Scan Now</strong> to fetch and score remote jobs tailored to your keywords!</div>`;
         return;
       }
 
@@ -1292,28 +1367,28 @@ def index():
             </div>
             <div class="flex flex-wrap items-center gap-2">
               ${!profile.is_cloud ? `
-                <button onclick="autoFill(${j.id})" class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-3.5 py-2 rounded-lg">
+                <button type="button" onclick="autoFill(${j.id})" class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-3.5 py-2 rounded-lg">
                   Auto-Fill in Chrome
                 </button>
               ` : ''}
               <button type="button" onclick="openApplyRoute(${j.id})" class="${profile.is_cloud ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'} text-xs px-3.5 py-2 rounded-lg">
                 Apply & Attach CV ↗
               </button>
-              ${j.status !== 'applied' ? `<button onclick="markStatus(${j.id}, 'applied')" class="bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs px-3 py-2 rounded-lg">Mark Applied</button>` : ''}
-              ${j.status === 'new' ? `<button onclick="markStatus(${j.id}, 'skipped')" class="bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 text-xs px-3 py-2 rounded-lg">Skip</button>` : ''}
+              ${j.status !== 'applied' ? `<button type="button" onclick="markStatus(${j.id}, 'applied')" class="bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs px-3 py-2 rounded-lg">Mark Applied</button>` : ''}
+              ${j.status === 'new' ? `<button type="button" onclick="markStatus(${j.id}, 'skipped')" class="bg-slate-800 hover:bg-rose-950 text-slate-400 hover:text-rose-300 text-xs px-3 py-2 rounded-lg">Skip</button>` : ''}
             </div>
           </div>
 
           ${j.outreach_hook ? `
             <div class="bg-slate-950/70 border border-slate-800/80 rounded-lg p-3 text-xs text-slate-300 flex items-start justify-between gap-2">
               <div><span class="text-emerald-400 font-semibold">Hook:</span> ${escapeHtml(j.outreach_hook)}</div>
-              <button onclick="copyField(${j.id}, 'outreach_hook', 'Outreach hook')" class="shrink-0 bg-slate-800 px-2.5 py-1 rounded text-[11px] text-slate-200">Copy</button>
+              <button type="button" onclick="copyField(${j.id}, 'outreach_hook', 'Outreach hook')" class="shrink-0 bg-slate-800 px-2.5 py-1 rounded text-[11px] text-slate-200">Copy</button>
             </div>
           ` : ''}
 
           ${j.cover_letter ? `
             <div class="flex items-center gap-2">
-              <button onclick="copyField(${j.id}, 'cover_letter', 'Cover letter')" class="bg-slate-800 hover:bg-slate-700 text-emerald-300 text-xs px-3 py-1.5 rounded-lg border border-slate-700">
+              <button type="button" onclick="copyField(${j.id}, 'cover_letter', 'Cover letter')" class="bg-slate-800 hover:bg-slate-700 text-emerald-300 text-xs px-3 py-1.5 rounded-lg border border-slate-700">
                 Copy Tailored Cover Letter
               </button>
               <details class="text-xs text-slate-400 flex-1">
@@ -1324,7 +1399,7 @@ def index():
           ` : ''}
         </div>
       `).join('');
-      window._jobsMap = Object.fromEntries(filteredJobs.map(j => [j.id, j]));
+      window._jobsMap = Object.fromEntries(data.jobs.map(j => [j.id, j]));
     }
 
     function escapeHtml(str) {
@@ -1361,65 +1436,6 @@ def index():
       showToast(data.message);
       loadJobs();
     }
-
-    let activeKeywordFilter = '';
-    let draftKeywords = [];
-
-    function renderKeywordEditor() {
-      const box = document.getElementById('keywordTags');
-      const hidden = document.getElementById('inKeywords');
-      if (!box || !hidden) return;
-      hidden.value = draftKeywords.join(', ');
-      if (!draftKeywords.length) {
-        box.innerHTML = '<span class="text-[11px] text-slate-500">No keywords added yet. Add skills/roles like React, TypeScript, Node.js, Python.</span>';
-        return;
-      }
-      box.innerHTML = draftKeywords.map((kw, idx) =>
-        `<button type="button" onclick="removeKeywordAt(${idx})" title="Click to remove"
-          class="inline-flex items-center gap-1 text-[11px] bg-slate-800 hover:bg-rose-950 text-emerald-300 hover:text-rose-200 px-2.5 py-1 rounded-full border border-slate-700 transition">
-          <span>${escapeHtml(kw)}</span><span class="font-bold">×</span>
-        </button>`
-      ).join('');
-    }
-
-    function addKeywordFromDraft() {
-      const inp = document.getElementById('inKeywordDraft');
-      if (!inp) return;
-      const parts = inp.value.split(/[,\n]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
-      for (const p of parts) {
-        if (!draftKeywords.includes(p)) draftKeywords.push(p);
-      }
-      inp.value = '';
-      renderKeywordEditor();
-    }
-
-    function removeKeywordAt(idx) {
-      draftKeywords.splice(idx, 1);
-      renderKeywordEditor();
-    }
-
-    function toggleKeywordFilter(kw) {
-      activeKeywordFilter = (activeKeywordFilter === kw) ? '' : kw;
-      loadJobs();
-    }
-
-    function openApplyRoute(jobId) {
-      const { userEmail, dbUrl } = getCreds();
-      const params = new URLSearchParams();
-      if (userEmail) params.set('email', userEmail);
-      if (dbUrl) params.set('db', dbUrl);
-      if (!profile.is_cloud) {
-        autoFill(jobId);
-      }
-      window.open(apiUrl(`/apply/${jobId}?${params.toString()}`), '_blank');
-    }
-
-    document.addEventListener('keydown', (e) => {
-      if (e.target && e.target.id === 'inKeywordDraft' && (e.key === 'Enter' || e.key === ',')) {
-        e.preventDefault();
-        addKeywordFromDraft();
-      }
-    });
 
     initApp();
   </script>
