@@ -17,32 +17,37 @@ import job_agent
 BASE_DIR = Path(__file__).parent.resolve()
 DB_PATH = BASE_DIR / "jobs.db"
 CONFIG_PATH = BASE_DIR / "config.json"
-ENV_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-ENV_GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+DEFAULT_DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DEFAULT_GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 IS_CLOUD = bool(os.getenv("SPACE_ID") or os.getenv("RENDER") or os.getenv("CLOUD_MODE"))
 
 app = FastAPI(title="Remote Job Agent PWA")
 active_scans: set[str] = set()
 
 
-def resolve_credentials(request: Optional[Request] = None) -> tuple[str, str]:
-    db_url = ENV_DATABASE_URL
-    gemini_key = ENV_GEMINI_API_KEY
+def resolve_context(request: Optional[Request] = None) -> tuple[str, str, str]:
+    """Returns (db_url, gemini_key, user_email) from headers with server env fallback for infra."""
+    db_url = DEFAULT_DATABASE_URL
+    gemini_key = DEFAULT_GEMINI_API_KEY
+    user_email = ""
     if request is not None:
         hdr_db = (request.headers.get("x-database-url") or "").strip()
         hdr_key = (request.headers.get("x-gemini-key") or "").strip()
+        hdr_email = (request.headers.get("x-user-email") or "").strip().lower()
         if hdr_db:
             db_url = hdr_db
         if hdr_key:
             gemini_key = hdr_key
-    return db_url, gemini_key
+        if hdr_email:
+            user_email = hdr_email
+    return db_url, gemini_key, user_email
 
 
 class DBWrapper:
     """Unified cursor wrapper supporting Neon PostgreSQL (psycopg) and local SQLite."""
 
     def __init__(self, db_url: str = ""):
-        self.db_url = (db_url or "").strip()
+        self.db_url = (db_url or DEFAULT_DATABASE_URL).strip()
         self.is_pg = bool(self.db_url)
         if self.is_pg:
             import psycopg
@@ -67,9 +72,9 @@ class DBWrapper:
             sql = sql.replace("?", "%s")
             sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
             if "INSERT OR IGNORE INTO jobs" in sql:
-                sql = sql.replace("INSERT OR IGNORE INTO jobs", "INSERT INTO jobs") + " ON CONFLICT (link) DO NOTHING"
+                sql = sql.replace("INSERT OR IGNORE INTO jobs", "INSERT INTO jobs") + " ON CONFLICT (user_id, link) DO NOTHING"
             elif "INSERT OR IGNORE INTO seen_urls" in sql:
-                sql = sql.replace("INSERT OR IGNORE INTO seen_urls", "INSERT INTO seen_urls") + " ON CONFLICT (link) DO NOTHING"
+                sql = sql.replace("INSERT OR IGNORE INTO seen_urls", "INSERT INTO seen_urls") + " ON CONFLICT (user_id, link) DO NOTHING"
         cur = self.conn.cursor()
         cur.execute(sql, tuple(params))
         return cur
@@ -79,9 +84,29 @@ def init_db(db_url: str = "") -> None:
     with DBWrapper(db_url) as db:
         db.execute(
             """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                full_name TEXT NOT NULL,
+                phone TEXT DEFAULT '',
+                location TEXT DEFAULT 'Remote',
+                linkedin TEXT DEFAULT '',
+                github TEXT DEFAULT '',
+                portfolio TEXT DEFAULT '',
+                cv_summary TEXT DEFAULT '',
+                skills_json TEXT DEFAULT '[]',
+                cv_pdf_b64 TEXT DEFAULT '',
+                cv_filename TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        db.execute(
+            """
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                link TEXT UNIQUE NOT NULL,
+                user_id INTEGER NOT NULL DEFAULT 1,
+                link TEXT NOT NULL,
                 title TEXT NOT NULL,
                 company TEXT NOT NULL,
                 source TEXT DEFAULT '',
@@ -92,72 +117,46 @@ def init_db(db_url: str = "") -> None:
                 outreach_hook TEXT DEFAULT '',
                 cover_letter TEXT DEFAULT '',
                 status TEXT DEFAULT 'new',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                UNIQUE(user_id, link)
             )
             """
         )
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS seen_urls (
-                link TEXT PRIMARY KEY
-            )
-            """
-        )
-        db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+                user_id INTEGER NOT NULL DEFAULT 1,
+                link TEXT NOT NULL,
+                PRIMARY KEY (user_id, link)
             )
             """
         )
 
+        # Migrate legacy single-user tables if user_id column was missing
+        if db.is_pg:
+            db.execute("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1")
+            db.execute("ALTER TABLE seen_urls ADD COLUMN IF NOT EXISTS user_id INTEGER NOT NULL DEFAULT 1")
+            db.execute("ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_link_key")
+            db.execute(
+                """
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint WHERE conname = 'jobs_user_id_link_key'
+                    ) THEN
+                        ALTER TABLE jobs ADD CONSTRAINT jobs_user_id_link_key UNIQUE (user_id, link);
+                    END IF;
+                END $$;
+                """
+            )
 
-def get_setting(db: DBWrapper, key: str, default: str = "") -> str:
-    row = db.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
-    return dict(row)["value"] if row else default
 
-
-def set_setting(db: DBWrapper, key: str, value: str) -> None:
-    if db.is_pg:
-        db.execute(
-            "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            (key, value),
-        )
-    else:
-        db.execute(
-            "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-
-
-def load_user_profile(db_url: str) -> dict:
-    local_cfg = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else {}
+def get_user_by_email(db_url: str, email: str) -> Optional[dict]:
+    if not email:
+        return None
     with DBWrapper(db_url) as db:
-        raw = get_setting(db, "profile_json", "")
-        cv_summary = get_setting(db, "cv_summary", "")
-        cv_filename = get_setting(db, "cv_filename", "")
-        setup_done = get_setting(db, "setup_completed", "") == "true"
-
-    stored = json.loads(raw) if raw else {}
-    # If server has env vars + local config already seeded, allow immediate access
-    has_env_defaults = bool(ENV_DATABASE_URL and ENV_GEMINI_API_KEY and local_cfg.get("full_name"))
-    return {
-        "setup_completed": setup_done or has_env_defaults,
-        "full_name": stored.get("full_name") or local_cfg.get("full_name", ""),
-        "email": stored.get("email") or local_cfg.get("email", ""),
-        "phone": stored.get("phone") or local_cfg.get("phone", ""),
-        "location": stored.get("location") or local_cfg.get("location", ""),
-        "linkedin": stored.get("linkedin") or local_cfg.get("linkedin", ""),
-        "github": stored.get("github") or local_cfg.get("github", ""),
-        "portfolio": stored.get("portfolio") or local_cfg.get("portfolio", ""),
-        "cv_summary": cv_summary,
-        "cv_filename": cv_filename or ("Kassahun_Takele_CV.pdf" if (BASE_DIR / "Kassahun_Takele_CV.pdf").exists() else ""),
-        "has_server_db": bool(ENV_DATABASE_URL),
-        "has_server_gemini": bool(ENV_GEMINI_API_KEY),
-        "is_cloud": IS_CLOUD,
-        "db_mode": "PostgreSQL" if db_url else "SQLite (Local)",
-    }
+        row = db.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email.strip(),)).fetchone()
+        return dict(row) if row else None
 
 
 class StatusUpdate(BaseModel):
@@ -166,81 +165,127 @@ class StatusUpdate(BaseModel):
 
 @app.on_event("startup")
 def on_startup():
-    if ENV_DATABASE_URL or not IS_CLOUD:
+    if DEFAULT_DATABASE_URL or not IS_CLOUD:
         try:
-            init_db(ENV_DATABASE_URL)
+            init_db(DEFAULT_DATABASE_URL)
         except Exception as exc:
             print(f"[!] Startup DB notice: {exc}")
 
 
 @app.get("/api/profile")
 def get_profile(request: Request):
-    db_url, gemini_key = resolve_credentials(request)
-    if IS_CLOUD and not db_url:
+    db_url, gemini_key, user_email = resolve_context(request)
+    if not db_url and IS_CLOUD:
         return {
-            "setup_completed": False,
-            "needs_db": True,
+            "authenticated": False,
             "has_server_db": False,
-            "has_server_gemini": bool(ENV_GEMINI_API_KEY),
-            "is_cloud": IS_CLOUD,
+            "has_server_gemini": bool(DEFAULT_GEMINI_API_KEY),
             "db_mode": "Not Connected",
         }
+
+    init_db(db_url)
+    if not user_email:
+        return {
+            "authenticated": False,
+            "has_server_db": bool(DEFAULT_DATABASE_URL),
+            "has_server_gemini": bool(DEFAULT_GEMINI_API_KEY),
+            "db_mode": "PostgreSQL (Shared)" if db_url else "SQLite (Local)",
+        }
+
+    user = get_user_by_email(db_url, user_email)
+    if not user:
+        return {
+            "authenticated": False,
+            "has_server_db": bool(DEFAULT_DATABASE_URL),
+            "has_server_gemini": bool(DEFAULT_GEMINI_API_KEY),
+            "db_mode": "PostgreSQL (Shared)" if db_url else "SQLite (Local)",
+            "error": "No account found for that email. Please complete the New User setup below.",
+        }
+
+    return {
+        "authenticated": True,
+        "user_id": user["id"],
+        "email": user["email"],
+        "full_name": user["full_name"],
+        "phone": user["phone"],
+        "location": user["location"],
+        "linkedin": user["linkedin"],
+        "github": user["github"],
+        "portfolio": user["portfolio"],
+        "cv_summary": user["cv_summary"],
+        "skills": json.loads(user["skills_json"] or "[]"),
+        "cv_filename": user["cv_filename"],
+        "has_server_db": bool(DEFAULT_DATABASE_URL),
+        "has_server_gemini": bool(DEFAULT_GEMINI_API_KEY),
+        "has_gemini": bool(gemini_key),
+        "is_cloud": IS_CLOUD,
+        "db_mode": "PostgreSQL" if db_url else "SQLite (Local)",
+    }
+
+
+@app.post("/api/login")
+def login_by_email(request: Request, email: str = Form(...), database_url: str = Form(default="")):
+    hdr_db, _, _ = resolve_context(request)
+    db_url = database_url.strip() or hdr_db
+    clean_email = email.strip().lower()
+    if not clean_email:
+        raise HTTPException(status_code=400, detail="Email is required.")
     try:
         init_db(db_url)
-        prof = load_user_profile(db_url)
-        prof["has_gemini"] = bool(gemini_key)
-        return prof
     except Exception as exc:
-        return JSONResponse(
-            status_code=400,
-            content={"setup_completed": False, "error": f"Database connection failed: {exc}"},
-        )
+        raise HTTPException(status_code=400, detail=f"Database connection failed: {exc}")
+
+    user = get_user_by_email(db_url, clean_email)
+    if not user:
+        raise HTTPException(status_code=404, detail="Email not registered yet. Switch to 'New User Setup' to upload your CV.")
+
+    return {"ok": True, "email": user["email"], "database_url": database_url.strip()}
 
 
 @app.post("/api/setup")
 async def save_setup(
     request: Request,
-    database_url: str = Form(default=""),
-    gemini_api_key: str = Form(default=""),
-    full_name: str = Form(default=""),
-    email: str = Form(default=""),
+    email: str = Form(...),
+    full_name: str = Form(...),
     phone: str = Form(default=""),
     location: str = Form(default=""),
     linkedin: str = Form(default=""),
     github: str = Form(default=""),
     portfolio: str = Form(default=""),
+    database_url: str = Form(default=""),
+    gemini_api_key: str = Form(default=""),
     cv_summary: str = Form(default=""),
     cv_file: Optional[UploadFile] = File(default=None),
 ):
-    hdr_db, hdr_key = resolve_credentials(request)
+    hdr_db, hdr_key, _ = resolve_context(request)
     db_url = database_url.strip() or hdr_db
     gem_key = gemini_api_key.strip() or hdr_key
+    clean_email = email.strip().lower()
 
-    if IS_CLOUD and not db_url:
-        raise HTTPException(status_code=400, detail="Neon PostgreSQL DATABASE_URL is required.")
-    if not gem_key:
-        raise HTTPException(status_code=400, detail="Gemini API Key is required.")
+    if not clean_email or "@" not in clean_email:
+        raise HTTPException(status_code=400, detail="A valid Email address is required to identify your profile.")
     if not full_name.strip():
         raise HTTPException(status_code=400, detail="Full Name is required.")
+    if IS_CLOUD and not db_url:
+        raise HTTPException(status_code=400, detail="Backend Database URL is required.")
+    if not gem_key:
+        raise HTTPException(status_code=400, detail="Gemini API Key is required.")
 
     try:
         init_db(db_url)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not connect to Neon PostgreSQL: {exc}")
+        raise HTTPException(status_code=400, detail=f"Could not connect to database: {exc}")
 
-    profile_payload = {
-        "full_name": full_name.strip(),
-        "email": email.strip(),
-        "phone": phone.strip(),
-        "location": location.strip() or "Remote",
-        "linkedin": linkedin.strip(),
-        "github": github.strip(),
-        "portfolio": portfolio.strip(),
-    }
-
+    existing = get_user_by_email(db_url, clean_email)
     extracted_summary = cv_summary.strip()
-    pdf_b64 = ""
-    pdf_name = ""
+    extracted_skills: list[str] = json.loads(existing["skills_json"]) if existing and existing.get("skills_json") else []
+    pdf_b64 = existing.get("cv_pdf_b64", "") if existing else ""
+    pdf_name = existing.get("cv_filename", "") if existing else ""
+
+    profile_meta = {
+        "full_name": full_name.strip(),
+        "location": location.strip() or "Remote",
+    }
 
     if cv_file and cv_file.filename:
         if not cv_file.filename.lower().endswith(".pdf"):
@@ -248,59 +293,137 @@ async def save_setup(
         pdf_bytes = await cv_file.read()
         pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
         pdf_name = cv_file.filename
-        if not extracted_summary:
-            try:
-                extracted_summary = await asyncio.to_thread(
-                    job_agent.extract_cv_summary_from_pdf, pdf_bytes, profile_payload, gem_key
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Gemini could not read CV PDF (check API key): {exc}")
+        try:
+            ai_summary, ai_skills = await asyncio.to_thread(
+                job_agent.extract_cv_profile_from_pdf, pdf_bytes, profile_meta, gem_key
+            )
+            if not extracted_summary:
+                extracted_summary = ai_summary
+            if ai_skills:
+                extracted_skills = ai_skills
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not parse CV PDF with Gemini: {exc}")
+
+    final_summary = extracted_summary or (existing.get("cv_summary", "") if existing else "")
+    if not final_summary:
+        raise HTTPException(status_code=400, detail="Please upload your CV PDF so we can match jobs to your skills.")
+
+    if not extracted_skills:
+        extracted_skills = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9.+#-]{2,}", final_summary)[:20]]
 
     with DBWrapper(db_url) as db:
-        existing_summary = get_setting(db, "cv_summary", "")
-        final_summary = extracted_summary or existing_summary
-        if not final_summary:
-            raise HTTPException(status_code=400, detail="Please upload a CV PDF or paste your skills/experience summary.")
-        set_setting(db, "profile_json", json.dumps(profile_payload))
-        set_setting(db, "cv_summary", final_summary)
-        set_setting(db, "setup_completed", "true")
-        if pdf_b64:
-            set_setting(db, "cv_pdf_b64", pdf_b64)
-            set_setting(db, "cv_filename", pdf_name)
+        if existing:
+            db.execute(
+                """
+                UPDATE users
+                SET full_name = ?, phone = ?, location = ?, linkedin = ?, github = ?, portfolio = ?,
+                    cv_summary = ?, skills_json = ?, cv_pdf_b64 = ?, cv_filename = ?
+                WHERE id = ?
+                """,
+                (
+                    full_name.strip(),
+                    phone.strip(),
+                    location.strip() or "Remote",
+                    linkedin.strip(),
+                    github.strip(),
+                    portfolio.strip(),
+                    final_summary,
+                    json.dumps(extracted_skills),
+                    pdf_b64,
+                    pdf_name,
+                    existing["id"],
+                ),
+            )
+            user_id = existing["id"]
+        else:
+            # Assign legacy user_id=1 rows to Kassahun's email if migrating first time
+            row_count = dict(db.execute("SELECT COUNT(*) AS cnt FROM users").fetchone())["cnt"]
+            if row_count == 0 and "kass" in clean_email:
+                db.execute(
+                    """
+                    INSERT INTO users (id, email, full_name, phone, location, linkedin, github, portfolio, cv_summary, skills_json, cv_pdf_b64, cv_filename, created_at)
+                    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_email,
+                        full_name.strip(),
+                        phone.strip(),
+                        location.strip() or "Remote",
+                        linkedin.strip(),
+                        github.strip(),
+                        portfolio.strip(),
+                        final_summary,
+                        json.dumps(extracted_skills),
+                        pdf_b64,
+                        pdf_name,
+                        datetime.now().isoformat(),
+                    ),
+                )
+                if db.is_pg:
+                    db.execute("SELECT setval(pg_get_serial_sequence('users', 'id'), GREATEST(1, (SELECT MAX(id) FROM users)))")
+            else:
+                db.execute(
+                    """
+                    INSERT INTO users (email, full_name, phone, location, linkedin, github, portfolio, cv_summary, skills_json, cv_pdf_b64, cv_filename, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_email,
+                        full_name.strip(),
+                        phone.strip(),
+                        location.strip() or "Remote",
+                        linkedin.strip(),
+                        github.strip(),
+                        portfolio.strip(),
+                        final_summary,
+                        json.dumps(extracted_skills),
+                        pdf_b64,
+                        pdf_name,
+                        datetime.now().isoformat(),
+                    ),
+                )
 
     return {
         "ok": True,
-        "database_url": db_url,
-        "gemini_api_key": gem_key,
-        "cv_summary": final_summary,
+        "email": clean_email,
+        "database_url": database_url.strip(),
+        "gemini_api_key": gemini_api_key.strip(),
+        "skills": extracted_skills,
     }
 
 
 @app.get("/api/jobs")
 def list_jobs(request: Request, status: Optional[str] = None, min_score: int = 0):
-    db_url, _ = resolve_credentials(request)
-    if IS_CLOUD and not db_url:
-        return {"jobs": [], "scan_running": False}
-    init_db(db_url)
+    db_url, _, user_email = resolve_context(request)
+    if not user_email:
+        raise HTTPException(status_code=401, detail="Sign in or complete setup first.")
+    user = get_user_by_email(db_url, user_email)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found.")
+
+    scan_key = f"{db_url}:{user['id']}"
     with DBWrapper(db_url) as db:
-        query = "SELECT * FROM jobs WHERE score >= ?"
-        params: list = [min_score]
+        query = "SELECT * FROM jobs WHERE user_id = ? AND score >= ?"
+        params: list = [user["id"], min_score]
         if status and status != "all":
             query += " AND status = ?"
             params.append(status)
         query += " ORDER BY score DESC, id DESC"
         rows = db.execute(query, params).fetchall()
-        return {"jobs": [dict(r) for r in rows], "scan_running": (db_url or "local") in active_scans}
+        return {"jobs": [dict(r) for r in rows], "scan_running": scan_key in active_scans}
 
 
 @app.patch("/api/jobs/{job_id}/status")
 def update_status(request: Request, job_id: int, payload: StatusUpdate):
-    db_url, _ = resolve_credentials(request)
+    db_url, _, user_email = resolve_context(request)
+    user = get_user_by_email(db_url, user_email)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found.")
     with DBWrapper(db_url) as db:
-        row = db.execute("SELECT link FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        row = db.execute("SELECT id FROM jobs WHERE id = ? AND user_id = ?", (job_id, user["id"])).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
-        db.execute("UPDATE jobs SET status = ? WHERE id = ?", (payload.status, job_id))
+        db.execute("UPDATE jobs SET status = ? WHERE id = ? AND user_id = ?", (payload.status, job_id, user["id"]))
     return {"ok": True}
 
 
@@ -308,29 +431,27 @@ def update_status(request: Request, job_id: int, payload: StatusUpdate):
 async def trigger_autofill(request: Request, job_id: int):
     if IS_CLOUD:
         raise HTTPException(status_code=400, detail="Playwright auto-fill is only available when running locally on desktop")
-    db_url, gemini_key = resolve_credentials(request)
+    db_url, gemini_key, user_email = resolve_context(request)
+    user = get_user_by_email(db_url, user_email)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found.")
     with DBWrapper(db_url) as db:
-        row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        row = db.execute("SELECT * FROM jobs WHERE id = ? AND user_id = ?", (job_id, user["id"])).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Job not found")
         job = dict(row)
-    prof = load_user_profile(db_url)
-    asyncio.create_task(_run_browser_fill(job, prof, db_url, gemini_key))
+    asyncio.create_task(_run_browser_fill(job, user, gemini_key))
     return {"ok": True, "message": f"Opening Chrome for {job['title']} @ {job['company']}..."}
 
 
-async def _run_browser_fill(job: dict, prof: dict, db_url: str, gemini_key: str):
+async def _run_browser_fill(job: dict, user: dict, gemini_key: str):
     from playwright.async_api import async_playwright
 
-    cv_path = (BASE_DIR / "active_candidate_cv.pdf").resolve()
-    with DBWrapper(db_url) as db:
-        b64 = get_setting(db, "cv_pdf_b64", "")
-    if b64:
-        cv_path.write_bytes(base64.b64decode(b64))
-    elif (BASE_DIR / "Kassahun_Takele_CV.pdf").exists():
-        cv_path = (BASE_DIR / "Kassahun_Takele_CV.pdf").resolve()
+    cv_path = (BASE_DIR / f"candidate_{user['id']}_cv.pdf").resolve()
+    if user.get("cv_pdf_b64"):
+        cv_path.write_bytes(base64.b64decode(user["cv_pdf_b64"]))
 
-    full_name = prof.get("full_name", "")
+    full_name = user.get("full_name", "")
     parts = full_name.split()
     first_name = parts[0] if parts else ""
     last_name = " ".join(parts[1:]) if len(parts) > 1 else ""
@@ -355,12 +476,12 @@ async def _run_browser_fill(job: dict, prof: dict, db_url: str, gemini_key: str)
                 (r"full\s*name|^name$|_systemfield_name", full_name),
                 (r"first\s*name", first_name),
                 (r"last\s*name|surname", last_name),
-                (r"email", prof.get("email", "")),
-                (r"phone|mobile", prof.get("phone", "")),
-                (r"location|city|country", prof.get("location", "")),
-                (r"linkedin", prof.get("linkedin", "")),
-                (r"github", prof.get("github", "")),
-                (r"portfolio|website|personal\s*url", prof.get("portfolio", "")),
+                (r"email", user.get("email", "")),
+                (r"phone|mobile", user.get("phone", "")),
+                (r"location|city|country", user.get("location", "")),
+                (r"linkedin", user.get("linkedin", "")),
+                (r"github", user.get("github", "")),
+                (r"portfolio|website|personal\s*url", user.get("portfolio", "")),
             ]
 
             inputs = page.locator('input[type="text"], input[type="email"], input[type="tel"], input[type="url"], input:not([type])')
@@ -411,8 +532,8 @@ async def _run_browser_fill(job: dict, prof: dict, db_url: str, gemini_key: str)
                     job_agent.draft_custom_answers,
                     job["title"],
                     custom_questions,
-                    prof.get("cv_summary", ""),
-                    prof.get("location", ""),
+                    user.get("cv_summary", ""),
+                    user.get("location", ""),
                     full_name,
                     gemini_key,
                 )
@@ -433,34 +554,42 @@ async def _run_browser_fill(job: dict, prof: dict, db_url: str, gemini_key: str)
 
 @app.post("/api/scan")
 async def start_scan(request: Request):
-    db_url, gemini_key = resolve_credentials(request)
-    if IS_CLOUD and not db_url:
-        raise HTTPException(status_code=400, detail="Complete setup first.")
-    scan_key = db_url or "local"
+    db_url, gemini_key, user_email = resolve_context(request)
+    user = get_user_by_email(db_url, user_email)
+    if not user:
+        raise HTTPException(status_code=401, detail="Complete setup or sign in first.")
+    scan_key = f"{db_url}:{user['id']}"
     if scan_key in active_scans:
-        return {"ok": False, "message": "Scan already in progress"}
-    asyncio.create_task(_run_background_scan(db_url, gemini_key))
-    return {"ok": True, "message": "Background job scan started!"}
+        return {"ok": False, "message": "Scan already in progress for your profile"}
+    asyncio.create_task(_run_background_scan(db_url, gemini_key, user))
+    return {"ok": True, "message": f"Scanning remote jobs matching {user['full_name']}'s CV skills..."}
 
 
 @app.api_route("/api/cron/scan", methods=["GET", "POST"])
 async def cron_scan(request: Request):
-    """Passwordless endpoint for cron-job.org automated scans."""
-    db_url, gemini_key = resolve_credentials(request)
+    """Scans jobs for all registered users in the shared database."""
+    db_url, gemini_key, _ = resolve_context(request)
     if not db_url:
-        return {"ok": False, "message": "No server DATABASE_URL configured for cron."}
-    if db_url in active_scans:
-        return {"ok": False, "message": "Scan already in progress"}
-    asyncio.create_task(_run_background_scan(db_url, gemini_key))
-    return {"ok": True, "message": "Cron job scan triggered"}
+        return {"ok": False, "message": "No DATABASE_URL configured."}
+    init_db(db_url)
+    with DBWrapper(db_url) as db:
+        users = [dict(r) for r in db.execute("SELECT * FROM users").fetchall()]
+    started = 0
+    for u in users:
+        scan_key = f"{db_url}:{u['id']}"
+        if scan_key not in active_scans:
+            asyncio.create_task(_run_background_scan(db_url, gemini_key, u))
+            started += 1
+    return {"ok": True, "message": f"Triggered scan for {started} user(s)"}
 
 
-async def _run_background_scan(db_url: str, gemini_key: str):
-    scan_key = db_url or "local"
+async def _run_background_scan(db_url: str, gemini_key: str, user: dict):
+    user_id = user["id"]
+    scan_key = f"{db_url}:{user_id}"
     active_scans.add(scan_key)
     try:
         init_db(db_url)
-        prof = load_user_profile(db_url)
+        user_skills = json.loads(user.get("skills_json") or "[]")
         cfg = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else getattr(job_agent, "CONFIG", {})
         companies = json.loads((BASE_DIR / "companies.json").read_text()) if (BASE_DIR / "companies.json").exists() else {}
 
@@ -469,7 +598,7 @@ async def _run_background_scan(db_url: str, gemini_key: str):
         lever_boards = cfg.get("lever_boards") or companies.get("lever", [])
 
         with DBWrapper(db_url) as db:
-            seen = {dict(r)["link"] for r in db.execute("SELECT link FROM seen_urls").fetchall()}
+            seen = {dict(r)["link"] for r in db.execute("SELECT link FROM seen_urls WHERE user_id = ?", (user_id,)).fetchall()}
 
         raw_jobs = []
         if gh_boards:
@@ -487,22 +616,22 @@ async def _run_background_scan(db_url: str, gemini_key: str):
                 continue
             seen.add(link)
             new_seen_links.append(link)
-            if job_agent.passes_local_filter(j.get("title", ""), j.get("location", ""), j.get("description", "")):
+            if job_agent.passes_local_filter(j.get("title", ""), j.get("location", ""), j.get("description", ""), user_skills):
                 j["link"] = link
                 new_candidates.append(j)
 
         with DBWrapper(db_url) as db:
             for link in new_seen_links:
-                db.execute("INSERT OR IGNORE INTO seen_urls (link) VALUES (?)", (link,))
+                db.execute("INSERT OR IGNORE INTO seen_urls (user_id, link) VALUES (?, ?)", (user_id, link))
 
         for cand in new_candidates:
             ev = await asyncio.to_thread(
                 job_agent.evaluate_job,
                 cand["title"],
                 cand.get("description", ""),
-                prof.get("cv_summary", ""),
-                prof.get("location", ""),
-                prof.get("full_name", ""),
+                user.get("cv_summary", ""),
+                user.get("location", ""),
+                user.get("full_name", ""),
                 gemini_key,
             )
             if not ev:
@@ -520,10 +649,11 @@ async def _run_background_scan(db_url: str, gemini_key: str):
                 db.execute(
                     """
                     INSERT OR IGNORE INTO jobs
-                    (link, title, company, source, location, score, reason, matching_skills, outreach_hook, cover_letter, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+                    (user_id, link, title, company, source, location, score, reason, matching_skills, outreach_hook, cover_letter, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
                     """,
                     (
+                        user_id,
                         cand["link"],
                         clean_title,
                         company,
@@ -538,58 +668,25 @@ async def _run_background_scan(db_url: str, gemini_key: str):
                     ),
                 )
     except Exception as exc:
-        print(f"[!] Background scan error: {exc}")
+        print(f"[!] Background scan error for user {user_id}: {exc}")
     finally:
         active_scans.discard(scan_key)
 
 
-@app.post("/api/cv")
-async def upload_cv(request: Request, file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported")
-    db_url, gemini_key = resolve_credentials(request)
-    pdf_bytes = await file.read()
-    prof = load_user_profile(db_url)
-
-    extracted = ""
-    if gemini_key:
-        try:
-            extracted = await asyncio.to_thread(
-                job_agent.extract_cv_summary_from_pdf, pdf_bytes, prof, gemini_key
-            )
-        except Exception:
-            extracted = ""
-
-    with DBWrapper(db_url) as db:
-        set_setting(db, "cv_pdf_b64", base64.b64encode(pdf_bytes).decode("ascii"))
-        set_setting(db, "cv_filename", file.filename)
-        if extracted:
-            set_setting(db, "cv_summary", extracted)
-
-    return {"ok": True, "filename": file.filename}
-
-
 @app.get("/api/cv/download")
-def download_cv(request: Request, db: str = ""):
-    db_url, _ = resolve_credentials(request)
+def download_cv(request: Request, email: str = "", db: str = ""):
+    db_url, _, hdr_email = resolve_context(request)
     effective_db = db.strip() or db_url
-    with DBWrapper(effective_db) as conn:
-        b64 = get_setting(conn, "cv_pdf_b64", "")
-        fname = get_setting(conn, "cv_filename", "Candidate_CV.pdf")
-    if b64:
+    effective_email = email.strip() or hdr_email
+    user = get_user_by_email(effective_db, effective_email)
+    if user and user.get("cv_pdf_b64"):
+        fname = user.get("cv_filename") or "Candidate_CV.pdf"
         return Response(
-            content=base64.b64decode(b64),
+            content=base64.b64decode(user["cv_pdf_b64"]),
             media_type="application/pdf",
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
-    fallback = BASE_DIR / "Kassahun_Takele_CV.pdf"
-    if fallback.exists():
-        return Response(
-            content=fallback.read_bytes(),
-            media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="Kassahun_Takele_CV.pdf"'},
-        )
-    raise HTTPException(status_code=404, detail="No CV uploaded yet")
+    raise HTTPException(status_code=404, detail="No CV PDF uploaded for this account yet.")
 
 
 @app.get("/manifest.webmanifest")
@@ -617,7 +714,7 @@ def manifest():
 @app.get("/sw.js")
 def service_worker():
     sw_code = """
-const CACHE = 'remote-job-agent-v3';
+const CACHE = 'remote-job-agent-v4';
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/'])));
   self.skipWaiting();
@@ -653,11 +750,11 @@ def index():
           <h1 id="appTitle" class="text-lg sm:text-xl font-bold tracking-tight text-emerald-400">Remote Job Agent</h1>
           <span id="dbBadge" class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">Connecting...</span>
         </div>
-        <p class="text-[11px] text-slate-400">AI-Scored Remote Job Pipeline • Zero-Config Browser Setup</p>
+        <p id="subTitle" class="text-[11px] text-slate-400">Personalized AI Remote Job Pipeline</p>
       </div>
       <div id="headerActions" class="hidden flex flex-wrap items-center gap-2">
         <button onclick="openSetup(true)" class="bg-slate-800 hover:bg-slate-700 text-xs font-medium px-3 py-2 rounded-lg border border-slate-700">
-          Settings & CV
+          Profile & CV
         </button>
         <button onclick="downloadCV()" class="bg-slate-800 hover:bg-slate-700 text-xs font-medium px-3 py-2 rounded-lg border border-slate-700">
           CV PDF
@@ -665,130 +762,174 @@ def index():
         <button id="scanBtn" onclick="triggerScan()" class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-3.5 py-2 rounded-lg transition">
           Scan Now
         </button>
+        <button onclick="signOut()" class="bg-slate-900 hover:bg-rose-950 text-slate-400 hover:text-rose-300 text-xs px-2.5 py-2 rounded-lg border border-slate-800" title="Switch User">
+          Switch User
+        </button>
       </div>
     </div>
   </header>
 
   <main class="max-w-5xl mx-auto px-4 sm:px-6 py-5">
-    <!-- FIRST-TIME SETUP WIZARD -->
+    <!-- ONBOARDING / SIGN-IN SCREEN (Always shown on initial open / Incognito) -->
     <section id="setupWizard" class="hidden max-w-2xl mx-auto">
       <div class="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-7 shadow-2xl">
-        <div class="flex items-center justify-between gap-2 mb-2">
-          <span class="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">First-Time Setup</span>
+        <div class="flex items-center justify-between gap-2 mb-3">
+          <div class="flex gap-2">
+            <button type="button" id="tabNewUser" onclick="switchAuthTab('new')" class="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-semibold px-3.5 py-1.5 rounded-lg">
+              New User Setup
+            </button>
+            <button type="button" id="tabSignIn" onclick="switchAuthTab('signin')" class="bg-slate-950 text-slate-400 border border-slate-800 text-xs font-semibold px-3.5 py-1.5 rounded-lg">
+              Returning User (Sign In)
+            </button>
+          </div>
           <button id="cancelSetupBtn" onclick="closeSetup()" class="hidden text-xs text-slate-400 hover:text-white">Back to Queue ×</button>
-        </div>
-        <h2 class="text-xl sm:text-2xl font-bold text-white mb-2">Connect Your Database, AI Key & CV</h2>
-        <p class="text-xs sm:text-sm text-slate-400 mb-6">
-          No server configuration or password needed. Your credentials stay in your browser and your own Neon PostgreSQL database.
-        </p>
-
-        <!-- Step-by-Step Mini Flow -->
-        <div class="grid sm:grid-cols-3 gap-3 mb-6 text-xs">
-          <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5">
-            <div class="font-bold text-emerald-400 mb-1">1. Free Neon Database</div>
-            <p class="text-slate-400 mb-2">Create a free Postgres project and copy the pooled connection string.</p>
-            <a href="https://console.neon.tech/signup" target="_blank" class="inline-block text-sky-400 hover:underline font-medium">Open Neon Console ↗</a>
-          </div>
-          <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5">
-            <div class="font-bold text-emerald-400 mb-1">2. Free Gemini API Key</div>
-            <p class="text-slate-400 mb-2">Generate a free Google AI Studio API key to score roles and draft cover letters.</p>
-            <a href="https://aistudio.google.com/apikey" target="_blank" class="inline-block text-sky-400 hover:underline font-medium">Get Gemini Key ↗</a>
-          </div>
-          <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5">
-            <div class="font-bold text-emerald-400 mb-1">3. Upload CV & Launch</div>
-            <p class="text-slate-400 mb-2">Upload your resume PDF below—AI reads it automatically and starts matching jobs.</p>
-            <a href="https://dashboard.render.com" target="_blank" class="inline-block text-slate-400 hover:text-slate-200 underline">Self-host on Render ↗</a>
-          </div>
         </div>
 
         <div id="setupError" class="hidden bg-rose-950/70 border border-rose-500/40 text-rose-200 text-xs rounded-xl p-3.5 mb-4"></div>
 
-        <form id="setupForm" onsubmit="submitSetup(event)" class="space-y-4">
+        <!-- RETURNING USER LOGIN FORM -->
+        <form id="signInForm" onsubmit="submitSignIn(event)" class="hidden space-y-4">
           <div>
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Neon PostgreSQL Connection URL <span class="text-rose-400">*</span></label>
-            <input type="text" id="inDbUrl" name="database_url" placeholder="postgresql://neondb_owner:...@ep-...-pooler.aws.neon.tech/neondb?sslmode=require"
-              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            <p class="text-[11px] text-slate-500 mt-1">In Neon Dashboard → Connect → enable <strong>Connection pooling</strong> and copy the <code>postgresql://...</code> URI.</p>
+            <h2 class="text-xl font-bold text-white mb-1">Welcome Back</h2>
+            <p class="text-xs text-slate-400">Enter the email you registered with to load your CV-matched jobs.</p>
           </div>
-
           <div>
-            <label class="block text-xs font-semibold text-slate-300 mb-1">Gemini API Key <span class="text-rose-400">*</span></label>
-            <input type="password" id="inGeminiKey" name="gemini_api_key" placeholder="AIzaSy..."
-              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Your Registered Email <span class="text-rose-400">*</span></label>
+            <input type="email" id="loginEmail" name="email" placeholder="you@example.com" required
+              class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm text-white focus:outline-none focus:border-emerald-500" />
           </div>
-
-          <div class="grid sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">Full Name <span class="text-rose-400">*</span></label>
-              <input type="text" id="inFullName" name="full_name" placeholder="Jane Doe" required
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">Email</label>
-              <input type="email" id="inEmail" name="email" placeholder="jane@example.com"
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-          </div>
-
-          <div class="grid sm:grid-cols-2 gap-3">
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">Location & Timezone</label>
-              <input type="text" id="inLocation" name="location" placeholder="Addis Ababa, Ethiopia (UTC+3)"
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">Phone (Optional)</label>
-              <input type="text" id="inPhone" name="phone" placeholder="+251..."
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-          </div>
-
-          <div class="grid sm:grid-cols-3 gap-3">
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">LinkedIn URL</label>
-              <input type="url" id="inLinkedin" name="linkedin" placeholder="https://linkedin.com/in/..."
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">GitHub URL</label>
-              <input type="url" id="inGithub" name="github" placeholder="https://github.com/..."
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-300 mb-1">Portfolio URL</label>
-              <input type="url" id="inPortfolio" name="portfolio" placeholder="https://..."
-                class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
-            </div>
-          </div>
-
-          <div class="bg-slate-950 border border-slate-800 rounded-xl p-4">
-            <label class="block text-xs font-semibold text-slate-200 mb-1">Upload Your CV (PDF) <span class="text-rose-400">*</span></label>
-            <input type="file" id="inCvFile" name="cv_file" accept=".pdf"
-              class="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-500 file:text-slate-950 hover:file:bg-emerald-400 cursor-pointer" />
-            <p id="existingCvNote" class="text-[11px] text-emerald-400 mt-1.5 hidden"></p>
-            <details class="mt-3">
-              <summary class="text-[11px] text-slate-400 cursor-pointer hover:text-slate-200">Or view/edit extracted CV summary text</summary>
-              <textarea id="inCvSummary" name="cv_summary" rows="4" placeholder="Auto-filled from your PDF, or paste your tech stack & experience here..."
-                class="mt-2 w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"></textarea>
-            </details>
-          </div>
-
-          <button id="saveSetupBtn" type="submit" class="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm py-3 rounded-xl transition">
-            Save & Start Using Job Agent
+          <details class="text-xs text-slate-400">
+            <summary class="cursor-pointer hover:text-slate-200">Using a custom Neon Database URL? (Optional)</summary>
+            <input type="text" id="loginDbUrl" name="database_url" placeholder="Leave blank to use the shared app database"
+              class="mt-2 w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+          </details>
+          <button id="signInBtn" type="submit" class="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm py-3 rounded-xl transition">
+            Open My Job Queue
           </button>
         </form>
+
+        <!-- NEW USER / PROFILE & CV SETUP FORM -->
+        <div id="newUserPanel">
+          <h2 class="text-xl sm:text-2xl font-bold text-white mb-1">Set Up Your Profile & Upload Your CV</h2>
+          <p class="text-xs sm:text-sm text-slate-400 mb-5">
+            Your jobs and cover letters are matched strictly to the skills in your CV and isolated to your email account.
+          </p>
+
+          <!-- Setup Guidance Banner -->
+          <div id="dbConnectedNote" class="bg-emerald-950/40 border border-emerald-500/30 rounded-xl p-3.5 mb-5 text-xs text-emerald-200">
+            <strong>Shared Cloud Backend Ready:</strong> The app's Neon PostgreSQL database and AI engine are already connected—just enter your details and upload your CV PDF below (or expand <em>Advanced Backend Settings</em> to use your own Neon DB / Gemini Key).
+          </div>
+
+          <form id="setupForm" onsubmit="submitSetup(event)" class="space-y-4">
+            <div class="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">Email Address (Your Login ID) <span class="text-rose-400">*</span></label>
+                <input type="email" id="inEmail" name="email" placeholder="you@example.com" required
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">Full Name <span class="text-rose-400">*</span></label>
+                <input type="text" id="inFullName" name="full_name" placeholder="e.g. Kassahun Takele" required
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+            </div>
+
+            <div class="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">Location & Timezone <span class="text-rose-400">*</span></label>
+                <input type="text" id="inLocation" name="location" placeholder="Addis Ababa, Ethiopia (UTC+3)" required
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">Phone (Optional)</label>
+                <input type="text" id="inPhone" name="phone" placeholder="+251..."
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+            </div>
+
+            <div class="grid sm:grid-cols-3 gap-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">LinkedIn URL</label>
+                <input type="url" id="inLinkedin" name="linkedin" placeholder="https://linkedin.com/in/..."
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">GitHub URL</label>
+                <input type="url" id="inGithub" name="github" placeholder="https://github.com/..."
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-300 mb-1">Portfolio URL</label>
+                <input type="url" id="inPortfolio" name="portfolio" placeholder="https://..."
+                  class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+              </div>
+            </div>
+
+            <div class="bg-slate-950 border border-slate-800 rounded-xl p-4">
+              <label class="block text-xs font-semibold text-slate-200 mb-1">Upload Your CV (PDF) <span class="text-rose-400">*</span></label>
+              <p class="text-[11px] text-slate-400 mb-2">AI extracts your tech stack and experience from this PDF to filter and score matching remote jobs.</p>
+              <input type="file" id="inCvFile" name="cv_file" accept=".pdf"
+                class="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-500 file:text-slate-950 hover:file:bg-emerald-400 cursor-pointer" />
+              <p id="existingCvNote" class="text-[11px] text-emerald-400 mt-1.5 hidden"></p>
+              <details class="mt-3">
+                <summary class="text-[11px] text-slate-400 cursor-pointer hover:text-slate-200">View/edit extracted CV summary text</summary>
+                <textarea id="inCvSummary" name="cv_summary" rows="4" placeholder="Auto-extracted from your PDF..."
+                  class="mt-2 w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"></textarea>
+              </details>
+            </div>
+
+            <!-- Optional Custom Backend / Neon / Gemini Override -->
+            <details id="advancedBackendBox" class="bg-slate-950 border border-slate-800 rounded-xl p-4 text-xs">
+              <summary class="font-semibold text-slate-300 cursor-pointer">
+                Optional: Custom Backend URL / Neon DB & Gemini API Key (For Self-Hosting)
+              </summary>
+              <div class="mt-3 space-y-3">
+                <div class="grid sm:grid-cols-3 gap-2 text-[11px]">
+                  <a href="https://console.neon.tech/signup" target="_blank" class="bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-sky-400 hover:underline">1. Neon Postgres ↗</a>
+                  <a href="https://aistudio.google.com/apikey" target="_blank" class="bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-sky-400 hover:underline">2. Gemini API Key ↗</a>
+                  <a href="https://dashboard.render.com" target="_blank" class="bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-sky-400 hover:underline">3. Render Deploy ↗</a>
+                </div>
+                <div>
+                  <label class="block text-[11px] font-semibold text-slate-400 mb-1">Custom Backend API URL (Leave blank to use current host)</label>
+                  <input type="url" id="inBackendUrl" placeholder="https://your-backend.onrender.com"
+                    class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-semibold text-slate-400 mb-1">Custom Neon PostgreSQL URL (Leave blank to use shared DB)</label>
+                  <input type="text" id="inDbUrl" name="database_url" placeholder="postgresql://..."
+                    class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div>
+                  <label class="block text-[11px] font-semibold text-slate-400 mb-1">Custom Gemini API Key (Leave blank to use shared AI key)</label>
+                  <input type="password" id="inGeminiKey" name="gemini_api_key" placeholder="AIzaSy..."
+                    class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+              </div>
+            </details>
+
+            <button id="saveSetupBtn" type="submit" class="w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-sm py-3 rounded-xl transition">
+              Save Profile & View My Matched Jobs
+            </button>
+          </form>
+        </div>
       </div>
     </section>
 
     <!-- MAIN DASHBOARD -->
     <section id="dashboardView" class="hidden">
-      <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3 mb-5 flex flex-wrap items-center gap-2">
+      <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-3 mb-3 flex flex-wrap items-center gap-2">
         <span class="text-[11px] font-semibold text-slate-400 mr-1">1-Tap Copy:</span>
         <button onclick="copyProfile('full_name', 'Full Name')" class="bg-slate-800 active:bg-emerald-600 text-xs px-2.5 py-1.5 rounded-lg">Name</button>
         <button onclick="copyProfile('email', 'Email')" class="bg-slate-800 active:bg-emerald-600 text-xs px-2.5 py-1.5 rounded-lg">Email</button>
         <button onclick="copyProfile('linkedin', 'LinkedIn URL')" class="bg-slate-800 active:bg-emerald-600 text-xs px-2.5 py-1.5 rounded-lg">LinkedIn</button>
         <button onclick="copyProfile('github', 'GitHub URL')" class="bg-slate-800 active:bg-emerald-600 text-xs px-2.5 py-1.5 rounded-lg">GitHub</button>
         <button onclick="copyProfile('location', 'Location')" class="bg-slate-800 active:bg-emerald-600 text-xs px-2.5 py-1.5 rounded-lg">Location</button>
+      </div>
+
+      <!-- Active CV Skills Pill Bar -->
+      <div id="skillsBar" class="hidden bg-slate-900/50 border border-slate-800/80 rounded-xl px-3.5 py-2.5 mb-5 flex flex-wrap items-center gap-1.5">
+        <span class="text-[11px] font-semibold text-emerald-400 mr-1">Matching CV Skills:</span>
+        <div id="skillsList" class="flex flex-wrap gap-1.5"></div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
@@ -817,14 +958,22 @@ def index():
 
     function getCreds() {
       return {
+        userEmail: localStorage.getItem('rja_user_email') || '',
+        backendUrl: (localStorage.getItem('rja_backend_url') || '').replace(/\/$/, ''),
         dbUrl: localStorage.getItem('rja_database_url') || '',
         geminiKey: localStorage.getItem('rja_gemini_api_key') || '',
       };
     }
 
+    function apiUrl(path) {
+      const { backendUrl } = getCreds();
+      return backendUrl ? `${backendUrl}${path}` : path;
+    }
+
     function apiHeaders(extra = {}) {
-      const { dbUrl, geminiKey } = getCreds();
+      const { userEmail, dbUrl, geminiKey } = getCreds();
       const h = { ...extra };
+      if (userEmail) h['X-User-Email'] = userEmail;
       if (dbUrl) h['X-Database-Url'] = dbUrl;
       if (geminiKey) h['X-Gemini-Key'] = geminiKey;
       return h;
@@ -837,27 +986,44 @@ def index():
       setTimeout(() => t.classList.add('hidden'), 3200);
     }
 
+    function switchAuthTab(mode) {
+      const isNew = mode === 'new';
+      document.getElementById('newUserPanel').classList.toggle('hidden', !isNew);
+      document.getElementById('signInForm').classList.toggle('hidden', isNew);
+      document.getElementById('tabNewUser').className = isNew
+        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-semibold px-3.5 py-1.5 rounded-lg'
+        : 'bg-slate-950 text-slate-400 border border-slate-800 text-xs font-semibold px-3.5 py-1.5 rounded-lg';
+      document.getElementById('tabSignIn').className = !isNew
+        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-xs font-semibold px-3.5 py-1.5 rounded-lg'
+        : 'bg-slate-950 text-slate-400 border border-slate-800 text-xs font-semibold px-3.5 py-1.5 rounded-lg';
+      document.getElementById('setupError').classList.add('hidden');
+    }
+
     function openSetup(canCancel = false) {
       document.getElementById('dashboardView').classList.add('hidden');
       document.getElementById('setupWizard').classList.remove('hidden');
       document.getElementById('cancelSetupBtn').classList.toggle('hidden', !canCancel);
+      switchAuthTab('new');
 
-      const { dbUrl, geminiKey } = getCreds();
-      document.getElementById('inDbUrl').value = dbUrl;
-      document.getElementById('inGeminiKey').value = geminiKey;
+      const { userEmail, backendUrl, dbUrl, geminiKey } = getCreds();
+      document.getElementById('inEmail').value = profile.email || userEmail || '';
       document.getElementById('inFullName').value = profile.full_name || '';
-      document.getElementById('inEmail').value = profile.email || '';
       document.getElementById('inLocation').value = profile.location || '';
       document.getElementById('inPhone').value = profile.phone || '';
       document.getElementById('inLinkedin').value = profile.linkedin || '';
       document.getElementById('inGithub').value = profile.github || '';
       document.getElementById('inPortfolio').value = profile.portfolio || '';
       document.getElementById('inCvSummary').value = profile.cv_summary || '';
+      document.getElementById('inBackendUrl').value = backendUrl;
+      document.getElementById('inDbUrl').value = dbUrl;
+      document.getElementById('inGeminiKey').value = geminiKey;
 
       const cvNote = document.getElementById('existingCvNote');
       if (profile.cv_filename) {
-        cvNote.textContent = `Current CV saved: ${profile.cv_filename} (upload a new PDF only if you want to replace it)`;
+        cvNote.textContent = `Current CV saved: ${profile.cv_filename} (upload a new PDF only if you want to update it)`;
         cvNote.classList.remove('hidden');
+      } else {
+        cvNote.classList.add('hidden');
       }
     }
 
@@ -866,44 +1032,92 @@ def index():
       document.getElementById('dashboardView').classList.remove('hidden');
     }
 
-    async function submitSetup(e) {
+    function signOut() {
+      localStorage.removeItem('rja_user_email');
+      profile = {};
+      document.getElementById('headerActions').classList.add('hidden');
+      document.getElementById('appTitle').textContent = 'Remote Job Agent';
+      document.getElementById('subTitle').textContent = 'Personalized AI Remote Job Pipeline';
+      openSetup(false);
+    }
+
+    async function submitSignIn(e) {
       e.preventDefault();
-      const btn = document.getElementById('saveSetupBtn');
+      const btn = document.getElementById('signInBtn');
       const errBox = document.getElementById('setupError');
       errBox.classList.add('hidden');
       btn.disabled = true;
-      btn.textContent = 'Connecting & Analyzing CV...';
+      btn.textContent = 'Loading Your Profile...';
 
       try {
-        const fd = new FormData(document.getElementById('setupForm'));
-        const res = await fetch('/api/setup', {
+        const fd = new FormData(document.getElementById('signInForm'));
+        const res = await fetch(apiUrl('/api/login'), {
           method: 'POST',
           headers: apiHeaders(),
           body: fd,
         });
         const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || 'Setup failed');
-        }
+        if (!res.ok) throw new Error(data.detail || 'Sign in failed');
+        localStorage.setItem('rja_user_email', data.email);
         if (data.database_url) localStorage.setItem('rja_database_url', data.database_url);
-        if (data.gemini_api_key) localStorage.setItem('rja_gemini_api_key', data.gemini_api_key);
-        showToast('Setup complete!');
+        showToast(`Welcome back, ${data.email}!`);
         await initApp();
       } catch (err) {
         errBox.textContent = err.message;
         errBox.classList.remove('hidden');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Save & Start Using Job Agent';
+        btn.textContent = 'Open My Job Queue';
+      }
+    }
+
+    async function submitSetup(e) {
+      e.preventDefault();
+      const btn = document.getElementById('saveSetupBtn');
+      const errBox = document.getElementById('setupError');
+      errBox.classList.add('hidden');
+      btn.disabled = true;
+      btn.textContent = 'Saving Profile & Extracting CV Skills...';
+
+      try {
+        const customBackend = document.getElementById('inBackendUrl').value.trim().replace(/\/$/, '');
+        if (customBackend) localStorage.setItem('rja_backend_url', customBackend);
+        else localStorage.removeItem('rja_backend_url');
+
+        const fd = new FormData(document.getElementById('setupForm'));
+        const res = await fetch(apiUrl('/api/setup'), {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: fd,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Setup failed');
+
+        localStorage.setItem('rja_user_email', data.email);
+        if (data.database_url) localStorage.setItem('rja_database_url', data.database_url);
+        if (data.gemini_api_key) localStorage.setItem('rja_gemini_api_key', data.gemini_api_key);
+        showToast('Profile & CV saved! Filtering jobs for your skills...');
+        await initApp();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save Profile & View My Matched Jobs';
       }
     }
 
     async function initApp() {
-      const res = await fetch('/api/profile', { headers: apiHeaders() });
+      const res = await fetch(apiUrl('/api/profile'), { headers: apiHeaders() });
       profile = await res.json();
       document.getElementById('dbBadge').textContent = profile.db_mode || 'Setup Needed';
 
-      if (!res.ok || !profile.setup_completed) {
+      if (!profile.has_server_db && !getCreds().dbUrl) {
+        document.getElementById('dbConnectedNote').classList.add('hidden');
+        document.getElementById('advancedBackendBox').open = true;
+      }
+
+      if (!res.ok || !profile.authenticated) {
         document.getElementById('headerActions').classList.add('hidden');
         openSetup(false);
         if (profile.error) {
@@ -914,10 +1128,21 @@ def index():
         return;
       }
 
-      if (profile.full_name) {
-        document.getElementById('appTitle').textContent = `${profile.full_name.split(' ')[0]}'s Job Agent`;
-      }
+      document.getElementById('appTitle').textContent = `${profile.full_name.split(' ')[0]}'s Job Agent`;
+      document.getElementById('subTitle').textContent = `Signed in as ${profile.email} • Filtered by your CV`;
       document.getElementById('headerActions').classList.remove('hidden');
+
+      const skillsBar = document.getElementById('skillsBar');
+      const skillsList = document.getElementById('skillsList');
+      if (profile.skills && profile.skills.length) {
+        skillsList.innerHTML = profile.skills.slice(0, 14).map(s =>
+          `<span class="text-[11px] bg-slate-800 text-slate-200 px-2 py-0.5 rounded-md border border-slate-700">${escapeHtml(s)}</span>`
+        ).join('');
+        skillsBar.classList.remove('hidden');
+      } else {
+        skillsBar.classList.add('hidden');
+      }
+
       closeSetup();
       await loadJobs();
     }
@@ -929,9 +1154,11 @@ def index():
     }
 
     function downloadCV() {
-      const { dbUrl } = getCreds();
-      const q = dbUrl ? `?db=${encodeURIComponent(dbUrl)}` : '';
-      window.open(`/api/cv/download${q}`, '_blank');
+      const { userEmail, dbUrl } = getCreds();
+      const params = new URLSearchParams();
+      if (userEmail) params.set('email', userEmail);
+      if (dbUrl) params.set('db', dbUrl);
+      window.open(apiUrl(`/api/cv/download?${params.toString()}`), '_blank');
     }
 
     function setFilter(status) {
@@ -946,17 +1173,18 @@ def index():
     }
 
     async function loadJobs() {
-      const res = await fetch(`/api/jobs?status=${currentStatus}`, { headers: apiHeaders() });
+      const res = await fetch(apiUrl(`/api/jobs?status=${currentStatus}`), { headers: apiHeaders() });
+      if (res.status === 401) { signOut(); return; }
       const data = await res.json();
       const list = document.getElementById('jobsList');
-      document.getElementById('statsLabel').textContent = `${data.jobs.length} role(s)`;
+      document.getElementById('statsLabel').textContent = `${data.jobs.length} role(s) matched to your CV`;
 
       const scanBtn = document.getElementById('scanBtn');
       scanBtn.textContent = data.scan_running ? 'Scanning...' : 'Scan Now';
       scanBtn.disabled = data.scan_running;
 
       if (!data.jobs.length) {
-        list.innerHTML = `<div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">No roles in this view yet. Tap <strong class="text-emerald-400">Scan Now</strong> to fetch and score remote jobs against your CV!</div>`;
+        list.innerHTML = `<div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">No roles in your queue yet. Tap <strong class="text-emerald-400">Scan Now</strong> to fetch and score remote jobs tailored specifically to your CV skills!</div>`;
         return;
       }
 
@@ -1021,13 +1249,13 @@ def index():
     }
 
     async function autoFill(id) {
-      const res = await fetch(`/api/jobs/${id}/autofill`, { method: 'POST', headers: apiHeaders() });
+      const res = await fetch(apiUrl(`/api/jobs/${id}/autofill`), { method: 'POST', headers: apiHeaders() });
       const data = await res.json();
       showToast(data.message || 'Launching Chrome...');
     }
 
     async function markStatus(id, status) {
-      await fetch(`/api/jobs/${id}/status`, {
+      await fetch(apiUrl(`/api/jobs/${id}/status`), {
         method: 'PATCH',
         headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status })
@@ -1037,7 +1265,7 @@ def index():
     }
 
     async function triggerScan() {
-      const res = await fetch('/api/scan', { method: 'POST', headers: apiHeaders() });
+      const res = await fetch(apiUrl('/api/scan'), { method: 'POST', headers: apiHeaders() });
       const data = await res.json();
       showToast(data.message);
       loadJobs();

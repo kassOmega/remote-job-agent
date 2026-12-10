@@ -106,9 +106,10 @@ def save_json_set(path: Path, data: set[str]) -> None:
     path.write_text(json.dumps(sorted(data), indent=2))
 
 
-def passes_local_filter(title: str, location: str, description: str) -> bool:
+def passes_local_filter(title: str, location: str, description: str, custom_skills: list[str] | None = None) -> bool:
     blob = f"{title} {location} {description}".lower()
-    if not any(kw in blob for kw in STACK_KEYWORDS):
+    keywords = {s.lower().strip() for s in custom_skills if s and len(s.strip()) >= 2} if custom_skills else STACK_KEYWORDS
+    if not any(kw in blob for kw in keywords):
         return False
     if OBVIOUS_LOCAL_ONLY_RE.search(f"{title} {location} {description[:1000]}"):
         return False
@@ -226,6 +227,36 @@ def fetch_rss_jobs(feed_urls: list[str]) -> list[dict]:
                 "description": clean_html(entry.get("summary", "") or entry.get("description", "")),
             })
     return jobs
+
+
+class ExtractedCVProfile(BaseModel):
+    summary: str = Field(description="Comprehensive plain-text CV summary including role, years of experience, core tech stack, shipped projects, and location.")
+    skills: list[str] = Field(description="List of 10-25 lowercase technical keywords/skills from the CV (e.g. ['typescript', 'react', 'node.js', 'python', 'postgresql', 'aws']).")
+
+
+def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = "") -> tuple[str, list[str]]:
+    cl = get_genai_client(api_key)
+    prompt = (
+        "Analyze this resume PDF for a technical job-matching agent. "
+        "1) Produce a detailed plain-text CV summary (experience, stack, shipped projects, location). "
+        "2) Extract 10-25 lowercase technical skill/role keywords (frameworks, languages, cloud tools, domain terms) "
+        f"for candidate {profile.get('full_name', '')} located in {profile.get('location', 'Remote')}."
+    )
+    resp = cl.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=ExtractedCVProfile,
+            temperature=0.1,
+        ),
+    )
+    parsed = ExtractedCVProfile.model_validate_json(resp.text)
+    skills = [s.strip().lower() for s in parsed.skills if s.strip()]
+    return parsed.summary.strip(), skills
 
 
 def extract_cv_summary_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = "") -> str:
