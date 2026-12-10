@@ -463,13 +463,21 @@ def apply_job_page(request: Request, job_id: int, email: str = "", db: str = "")
       <p class="text-xs text-slate-400 mt-1">{job["company"]} • {job.get("location") or "Remote"}</p>
     </div>
     <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2">
-      <div class="text-xs font-semibold text-emerald-400">Your Uploaded CV Attachment</div>
-      {"<p class='text-xs text-slate-200'>Ready to attach: <strong>" + cv_name + "</strong></p><a id='cvLink' href='" + cv_download_url + "' download='" + cv_name + "' class='inline-block mt-1 bg-slate-800 hover:bg-slate-700 text-xs text-emerald-300 px-3 py-1.5 rounded-lg border border-slate-700'>Download Your CV (" + cv_name + ")</a>" if has_cv else "<p class='text-xs text-amber-300'>No CV PDF uploaded yet. Go to Profile & CV to upload your PDF.</p>"}
+      <div class="text-xs font-semibold text-emerald-400">Your Uploaded CV File</div>
+      {"<p class='text-xs text-slate-200'>File: <strong>" + cv_name + "</strong> — downloaded automatically so you can select/drop it into the application form.</p><a id='cvLink' href='" + cv_download_url + "' download='" + cv_name + "' class='inline-block mt-1 bg-slate-800 hover:bg-slate-700 text-xs text-emerald-300 px-3 py-1.5 rounded-lg border border-slate-700'>Download CV Again (" + cv_name + ")</a>" if has_cv else "<p class='text-xs text-amber-300'>No CV PDF uploaded on this profile yet. Upload one in Profile & CV.</p>"}
+    </div>
+    <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-2 text-xs text-slate-300">
+      <div class="font-semibold text-slate-200">Quick Candidate Fields</div>
+      <div><strong>Name:</strong> {user.get("full_name") or ""}</div>
+      <div><strong>Email:</strong> {user.get("email") or ""}</div>
+      <div><strong>Location:</strong> {user.get("location") or ""}</div>
+      <div><strong>LinkedIn:</strong> {user.get("linkedin") or "—"}</div>
+      <div><strong>GitHub:</strong> {user.get("github") or "—"}</div>
     </div>
     <div class="flex flex-wrap gap-3">
       <a id="continueApplyBtn" href="{job["link"]}" target="_blank" rel="noopener noreferrer"
         class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs px-4 py-2.5 rounded-xl">
-        Open Application Form & Attach CV ↗
+        Open Application Form ↗
       </a>
       <button type="button" onclick="markApplied()"
         class="bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 border border-sky-500/30 text-xs px-4 py-2.5 rounded-xl">
@@ -478,6 +486,7 @@ def apply_job_page(request: Request, job_id: int, email: str = "", db: str = "")
     </div>
   </div>
   <script>
+    {"(function(){ const a = document.createElement('a'); a.href = '" + cv_download_url + "'; a.download = '" + cv_name + "'; document.body.appendChild(a); a.click(); a.remove(); })();" if has_cv else ""}
     async function markApplied() {{
       await fetch("/api/jobs/{job_id}/status", {{
         method: "PATCH",
@@ -493,7 +502,6 @@ def apply_job_page(request: Request, job_id: int, email: str = "", db: str = "")
   </script>
 </body>
 </html>"""
-
 
 @app.post("/api/jobs/{job_id}/autofill")
 async def trigger_autofill(request: Request, job_id: int):
@@ -618,6 +626,28 @@ async def _run_browser_fill(job: dict, user: dict, gemini_key: str):
             print(f"[!] Browser auto-fill notice: {exc}")
         finally:
             await browser.close()
+
+
+@app.post("/api/profile/keywords")
+def update_profile_keywords(request: Request, payload: dict):
+    db_url, _, email = resolve_context(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    init_db(db_url)
+    user = get_user_by_email(db_url, email)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    raw_kws = payload.get("keywords", [])
+    if isinstance(raw_kws, str):
+        parts = [x.strip().lower() for x in re.split(r"[,\n]+", raw_kws) if x.strip()]
+    elif isinstance(raw_kws, list):
+        parts = [str(x).strip().lower() for x in raw_kws if str(x).strip()]
+    else:
+        parts = []
+    deduped = list(dict.fromkeys(parts))
+    with DBWrapper(db_url) as db:
+        db.execute("UPDATE users SET skills_json = ? WHERE id = ?", (json.dumps(deduped), user["id"]))
+    return {"ok": True, "skills": deduped}
 
 
 @app.post("/api/scan")
@@ -1011,9 +1041,34 @@ def index():
       </div>
 
       <!-- Active CV Skills Pill Bar -->
-      <div id="skillsBar" class="hidden bg-slate-900/50 border border-slate-800/80 rounded-xl px-3.5 py-2.5 mb-5 flex flex-wrap items-center gap-1.5">
-        <span class="text-[11px] font-semibold text-emerald-400 mr-1">Search Keywords:</span>
-        <div id="skillsList" class="flex flex-wrap gap-1.5"></div>
+      <div id="scanStatusBanner" class="hidden mb-4 bg-emerald-950/50 border border-emerald-500/30 rounded-xl px-4 py-2.5 text-xs text-emerald-200 flex items-center justify-between gap-3">
+        <span id="scanStatusText">Scanning remote job boards with your keywords...</span>
+        <span class="text-[11px] text-emerald-400">Auto-refreshing</span>
+      </div>
+
+      <div id="skillsBar" class="hidden mb-4 bg-slate-900/70 border border-slate-800/90 rounded-xl px-3.5 py-3 flex flex-col gap-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-xs text-slate-400 mr-1">Active Search Keywords (click to filter):</span>
+            <span id="skillsList" class="inline-flex flex-wrap items-center gap-1.5"></span>
+          </div>
+          <button id="clearFilterBtn" type="button" onclick="toggleKeywordFilter('')" class="hidden text-[11px] text-amber-300 hover:underline">
+            Clear filter
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-800/80">
+          <input type="text" id="inlineKeywordInput" placeholder="Add skill or keyword (e.g. next.js, nestjs, aws)..."
+            class="flex-1 min-w-[200px] bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+          <button type="button" onclick="addInlineKeyword()"
+            class="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 text-xs font-medium px-3 py-1.5 rounded-lg">
+            + Add
+          </button>
+          <button type="button" onclick="saveAndRescanKeywords()"
+            class="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs px-3 py-1.5 rounded-lg">
+            Save & Scan Keywords
+          </button>
+        </div>
+      </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
@@ -1274,13 +1329,8 @@ def index():
 
         const skillsBar = document.getElementById('skillsBar');
         const skillsList = document.getElementById('skillsList');
-        if (profile.skills && profile.skills.length) {
-          skillsList.innerHTML = profile.skills.map(s => {
-            const isSel = activeKeywordFilter === s;
-            const safeAttr = encodeURIComponent(s);
-            return `<button type="button" onclick="toggleKeywordFilter(decodeURIComponent('${safeAttr}'))"
-              class="text-[11px] px-2.5 py-0.5 rounded-md border transition cursor-pointer ${isSel ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'}">${escapeHtml(s)}</button>`;
-          }).join('');
+        if (true) {
+          renderDashboardKeywords();
           skillsBar.classList.remove('hidden');
         } else {
           skillsBar.classList.add('hidden');
@@ -1348,6 +1398,7 @@ def index():
       const scanBtn = document.getElementById('scanBtn');
       scanBtn.textContent = data.scan_running ? 'Scanning...' : 'Scan Now';
       scanBtn.disabled = data.scan_running;
+      syncScanBanner(Boolean(data.scan_running));
 
       if (!filteredJobs.length) {
         list.innerHTML = `<div class="bg-slate-900/60 border border-slate-800 rounded-xl p-8 text-center text-sm text-slate-400">No roles in your queue yet. Tap <strong class="text-emerald-400">Scan Now</strong> to fetch and score remote jobs tailored to your keywords!</div>`;
@@ -1429,6 +1480,99 @@ def index():
       showToast(`Marked as ${status}`);
       loadJobs();
     }
+
+        let scanPollTimer = null;
+
+    function syncScanBanner(isScanning) {
+      const banner = document.getElementById('scanStatusBanner');
+      const textEl = document.getElementById('scanStatusText');
+      if (!banner || !textEl) return;
+      const kws = (profile.skills || []).join(', ') || 'default stack keywords';
+      if (isScanning) {
+        textEl.textContent = `Scanning live job boards for keywords: ${kws} — evaluating & scoring matches...`;
+        banner.classList.remove('hidden');
+        if (!scanPollTimer) {
+          scanPollTimer = setInterval(async () => {
+            await loadJobs();
+          }, 3000);
+        }
+      } else {
+        banner.classList.add('hidden');
+        if (scanPollTimer) {
+          clearInterval(scanPollTimer);
+          scanPollTimer = null;
+        }
+      }
+    }
+
+    function addInlineKeyword() {
+      const inp = document.getElementById('inlineKeywordInput');
+      if (!inp) return;
+      const parts = inp.value.split(new RegExp('[,\\n]+')).map(s => s.trim().toLowerCase()).filter(Boolean);
+      const current = Array.isArray(profile.skills) ? [...profile.skills] : [];
+      for (const part of parts) {
+        if (!current.includes(part)) current.push(part);
+      }
+      profile.skills = current;
+      inp.value = '';
+      renderDashboardKeywords();
+    }
+
+    function removeDashboardKeyword(kw) {
+      profile.skills = (profile.skills || []).filter(x => x !== kw);
+      if (activeKeywordFilter === kw) activeKeywordFilter = '';
+      renderDashboardKeywords();
+      loadJobs();
+    }
+
+    function renderDashboardKeywords() {
+      const skillsBar = document.getElementById('skillsBar');
+      const skillsList = document.getElementById('skillsList');
+      const clearBtn = document.getElementById('clearFilterBtn');
+      if (!skillsBar || !skillsList) return;
+      const kws = profile.skills || [];
+      skillsBar.classList.remove('hidden');
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !activeKeywordFilter);
+      }
+      if (!kws.length) {
+        skillsList.innerHTML = '<span class="text-[11px] text-amber-300">No keywords set — add one below to match exact jobs.</span>';
+        return;
+      }
+      skillsList.innerHTML = kws.map(s => {
+        const isSel = activeKeywordFilter === s;
+        const safeEnc = encodeURIComponent(s);
+        return `<span class="inline-flex items-center gap-1 text-[11px] rounded-md border ${isSel ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-semibold' : 'bg-slate-800 text-slate-200 border-slate-700'}">
+          <button type="button" onclick="toggleKeywordFilter(decodeURIComponent('${safeEnc}'))" class="px-2 py-0.5 cursor-pointer">${escapeHtml(s)}</button>
+          <button type="button" onclick="removeDashboardKeyword(decodeURIComponent('${safeEnc}'))" title="Remove keyword" class="pr-1.5 pl-0.5 opacity-75 hover:opacity-100 cursor-pointer">×</button>
+        </span>`;
+      }).join('');
+    }
+
+    async function saveAndRescanKeywords() {
+      addInlineKeyword();
+      const res = await fetch(apiUrl('/api/profile/keywords'), {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ keywords: profile.skills || [] }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast(data.detail || 'Could not save keywords');
+        return;
+      }
+      profile.skills = data.skills || [];
+      renderDashboardKeywords();
+      showToast('Keywords saved — scanning matching jobs...');
+      await triggerScan();
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target && e.target.id === 'inlineKeywordInput' && (e.key === 'Enter' || e.key === ',')) {
+        e.preventDefault();
+        addInlineKeyword();
+      }
+    });
 
     async function triggerScan() {
       const res = await fetch(apiUrl('/api/scan'), { method: 'POST', headers: apiHeaders() });
