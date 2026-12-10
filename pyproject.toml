@@ -1,0 +1,28 @@
+[project]
+name = "remote-job-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Kassahun Takele", email = "kass3me@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "fastapi>=0.166.0",
+    "feedparser>=6.0.14",
+    "google-genai>=3.8.0",
+    "playwright>=1.65.3",
+    "psycopg[binary]>=3.3.10",
+    "pydantic>=2.14.4",
+    "python-multipart>=0.0.34",
+    "requests>=2.34.2",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+remote-job-agent = "remote_job_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"

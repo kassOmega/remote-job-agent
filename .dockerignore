@@ -1,0 +1,7 @@
+.venv
+.env
+jobs.db
+*.log
+*.err
+__pycache__
+.git

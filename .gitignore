@@ -1,0 +1,11 @@
+.venv/
+.env
+jobs.db
+seen_jobs.json
+applied_log.json
+shortlist_*.md
+cover_letters_*/
+*.log
+*.err
+__pycache__/
+.DS_Store
