@@ -1092,8 +1092,7 @@ def index():
     function addKeywordFromDraft() {
    const inp = document.getElementById('inKeywordDraft');
    if (!inp) return;
-   const parts = inp.value.split(/[,
-]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      const parts = inp.value.split(new RegExp('[,\\n]+')).map(s => s.trim().toLowerCase()).filter(Boolean);
    for (const part of parts) {
      if (!draftKeywords.includes(part)) draftKeywords.push(part);
    }
