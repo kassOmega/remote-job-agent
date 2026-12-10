@@ -1038,7 +1038,7 @@ def index():
               </div>
               <div id="keywordTags" class="flex flex-wrap gap-1.5 mb-3"></div>
               <input type="hidden" id="inKeywords" name="keywords" value="" />
-                class="mb-4 w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-emerald-500" />
+                
 
               <label class="block text-xs font-semibold text-slate-200 mb-1">Upload Your CV (PDF, Stored for Applications)</label>
               <p class="text-[11px] text-slate-400 mb-2">Saved on your profile for application auto-fill and download without PDF parsing.</p>
@@ -1078,25 +1078,6 @@ def index():
                   <input type="password" id="inGeminiKey" name="gemini_api_key" placeholder="AIzaSy..."
                     class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
                 </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
-                <div>
-                  <label class="block text-xs font-semibold text-slate-300 mb-1">Telegram Bot Token (Optional)</label>
-                  <input type="password" id="inTelegramToken" name="telegram_bot_token" placeholder="123456:ABC-DEF..."
-                    class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
-                </div>
-                <div>
-                  <label class="block text-xs font-semibold text-slate-300 mb-1">Telegram Chat ID (Optional)</label>
-                  <input type="text" id="inTelegramChatId" name="telegram_chat_id" placeholder="e.g. 987654321 or @channel"
-                    class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2 text-xs text-white focus:outline-none focus:border-emerald-500" />
-                </div>
-              </div>
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] text-slate-400">Get a token from <strong>@BotFather</strong> and your Chat ID from <strong>@userinfobot</strong> on Telegram.</span>
-                <button type="button" onclick="testTelegramFromForm()"
-                  class="shrink-0 bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-xs font-medium px-3 py-1.5 rounded-lg">
-                  Test Telegram
-                </button>
-              </div>
               </div>
             </details>
 
