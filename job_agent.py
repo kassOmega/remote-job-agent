@@ -19,8 +19,13 @@ COMPANIES = json.loads(Path("companies.json").read_text(encoding="utf-8"))
 SEEN_FILE = Path("seen_jobs.json")
 APPLIED_FILE = Path("applied_log.json")
 def get_genai_client(api_key: str = ""):
-    key = (api_key or "").strip()
-    return genai.Client(api_key=key) if key else genai.Client()
+    import os
+    key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not key:
+        return genai.Client()
+    if key.startswith("AQ."):
+        return genai.Client(vertexai=True, api_key=key)
+    return genai.Client(api_key=key)
 
 MY_CV_SUMMARY = f"""
 Name: {CONFIG['full_name']}
