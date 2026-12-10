@@ -18,6 +18,45 @@ CONFIG = json.loads(Path("config.json").read_text(encoding="utf-8"))
 COMPANIES = json.loads(Path("companies.json").read_text(encoding="utf-8"))
 SEEN_FILE = Path("seen_jobs.json")
 APPLIED_FILE = Path("applied_log.json")
+def _call_gemini_json(prompt: str, schema_cls, api_key: str = "", pdf_bytes: bytes | None = None, model: str = "gemini-3.5-flash-lite"):
+    import base64
+    import os
+    import requests
+    key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if key.startswith("AQ."):
+        parts = []
+        if pdf_bytes:
+            parts.append({"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(pdf_bytes).decode("ascii")}})
+        parts.append({"text": prompt})
+        url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={key}"
+        payload = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+                "responseSchema": schema_cls.model_json_schema(),
+            },
+        }
+        r = requests.post(url, json=payload, timeout=45)
+        if r.status_code != 200:
+            raise RuntimeError(f"Vertex Express HTTP {r.status_code}: {r.text[:400]}")
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return schema_cls.model_validate_json(text)
+
+    cl = genai.Client(api_key=key) if key else genai.Client()
+    contents = [types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), prompt] if pdf_bytes else prompt
+    resp = cl.models.generate_content(
+        model=model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=schema_cls,
+            temperature=0.1,
+        ),
+    )
+    return schema_cls.model_validate_json(resp.text)
+
+
 def get_genai_client(api_key: str = ""):
     import os
     key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
@@ -306,17 +345,7 @@ def evaluate_job(
     {description}
     """
     try:
-        cl = get_genai_client(api_key)
-        response = cl.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=JobEvaluation,
-                temperature=0.2,
-            ),
-        )
-        return JobEvaluation.model_validate_json(response.text)
+        return _call_gemini_json(prompt, JobEvaluation, api_key=api_key)
     except Exception as e:
         print(f"  [!] Gemini error on '{title}': {e}")
         return None
@@ -347,17 +376,7 @@ def draft_custom_answers(
     {json.dumps(questions, indent=2)}
     """
     try:
-        cl = get_genai_client(api_key)
-        response = cl.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=FormAnswers,
-                temperature=0.2,
-            ),
-        )
-        return FormAnswers.model_validate_json(response.text).answers
+        return _call_gemini_json(prompt, FormAnswers, api_key=api_key).answers
     except Exception:
         return {}
 
@@ -588,18 +607,6 @@ def extract_cv_profile_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = 
         "2) Extract 10-25 lowercase technical skill/role keywords (frameworks, languages, cloud tools, domain terms) "
         f"for candidate {profile.get('full_name', '')} located in {profile.get('location', 'Remote')}."
     )
-    resp = cl.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=[
-            types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExtractedCVProfile,
-            temperature=0.1,
-        ),
-    )
-    parsed = ExtractedCVProfile.model_validate_json(resp.text)
+    parsed = _call_gemini_json(prompt, ExtractedCVProfile, api_key=api_key, pdf_bytes=pdf_bytes)
     skills = [s.strip().lower() for s in parsed.skills if s.strip()]
     return parsed.summary.strip(), skills
