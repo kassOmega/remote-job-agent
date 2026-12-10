@@ -733,6 +733,7 @@ async def _run_background_scan(db_url: str, gemini_key: str, user: dict):
                 user.get("location", ""),
                 user.get("full_name", ""),
                 gemini_key,
+                user_skills,
             )
             if not ev:
                 continue
@@ -1575,6 +1576,13 @@ def index():
     });
 
     async function triggerScan() {
+      if (Array.isArray(profile.skills)) {
+        await fetch(apiUrl('/api/profile/keywords'), {
+          method: 'POST',
+          headers: apiHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ keywords: profile.skills }),
+        }).catch(() => {});
+      }
       const res = await fetch(apiUrl('/api/scan'), { method: 'POST', headers: apiHeaders() });
       const data = await res.json();
       showToast(data.message);
