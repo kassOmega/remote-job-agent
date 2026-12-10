@@ -18,7 +18,9 @@ CONFIG = json.loads(Path("config.json").read_text(encoding="utf-8"))
 COMPANIES = json.loads(Path("companies.json").read_text(encoding="utf-8"))
 SEEN_FILE = Path("seen_jobs.json")
 APPLIED_FILE = Path("applied_log.json")
-client = genai.Client()
+def get_genai_client(api_key: str = ""):
+    key = (api_key or "").strip()
+    return genai.Client(api_key=key) if key else genai.Client()
 
 MY_CV_SUMMARY = f"""
 Name: {CONFIG['full_name']}
@@ -226,20 +228,50 @@ def fetch_rss_jobs(feed_urls: list[str]) -> list[dict]:
     return jobs
 
 
-def evaluate_job(title: str, description: str) -> JobEvaluation | None:
+def extract_cv_summary_from_pdf(pdf_bytes: bytes, profile: dict, api_key: str = "") -> str:
+    cl = get_genai_client(api_key)
+    prompt = (
+        "Extract a clean, comprehensive plain-text CV summary from this resume PDF for a technical recruiter AI. "
+        "Include full name, target roles, years of experience, core tech stack, shipped projects with measurable details, "
+        f"and location ({profile.get('location', 'Remote')}). Return plain text only."
+    )
+    resp = cl.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
+            prompt,
+        ],
+    )
+    return (resp.text or "").strip()
+
+
+def evaluate_job(
+    title: str,
+    description: str,
+    cv_summary: str = "",
+    location: str = "",
+    full_name: str = "",
+    api_key: str = "",
+) -> JobEvaluation | None:
+    active_cv = (cv_summary or MY_CV_SUMMARY).strip()
+    active_loc = (location or CONFIG.get("location", "Remote")).strip()
+    active_name = (full_name or CONFIG.get("full_name", "Candidate")).strip()
     prompt = f"""
     Evaluate this remote job posting for the candidate below.
-    Be strict about location eligibility: many "remote" jobs hide US-only, SSN, W2, or EU-residency requirements inside the description. If it excludes Africa/Ethiopia or requires US/EU work authorization, set is_globally_eligible to false.
+    Be strict about location eligibility: many "remote" jobs hide US-only, SSN, W2, or EU-residency requirements inside the description.
+    Candidate location: {active_loc}. If the role strictly excludes the candidate's region or requires local work authorization they lack, set is_globally_eligible to false.
+    If is_globally_eligible is true and match_score >= 8, sign the cover letter as {active_name}.
 
     CANDIDATE CV:
-    {MY_CV_SUMMARY}
+    {active_cv}
 
     JOB TITLE: {title}
     JOB DESCRIPTION:
     {description}
     """
     try:
-        response = client.models.generate_content(
+        cl = get_genai_client(api_key)
+        response = cl.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
@@ -254,22 +286,33 @@ def evaluate_job(title: str, description: str) -> JobEvaluation | None:
         return None
 
 
-def draft_custom_answers(job_title: str, questions: list[str]) -> dict[str, str]:
+def draft_custom_answers(
+    job_title: str,
+    questions: list[str],
+    cv_summary: str = "",
+    location: str = "",
+    full_name: str = "",
+    api_key: str = "",
+) -> dict[str, str]:
     if not questions:
         return {}
+    active_cv = (cv_summary or MY_CV_SUMMARY).strip()
+    active_loc = (location or CONFIG.get("location", "Remote")).strip()
+    active_name = (full_name or CONFIG.get("full_name", "Candidate")).strip()
     prompt = f"""
-    You are helping {CONFIG['full_name']} fill out an engineering job application for: {job_title}.
+    You are helping {active_name} fill out an engineering job application for: {job_title}.
     Answer each custom question concisely (2-4 sentences) using ONLY facts from the CV below.
-    Never invent experience or degrees. If asked about visa sponsorship, clarify that the candidate works remotely as an independent contractor from Ethiopia (UTC+3) and requires no relocation or visa sponsorship.
+    Never invent experience or degrees. If asked about visa sponsorship, clarify that the candidate works remotely as an independent contractor from {active_loc} and requires no relocation or visa sponsorship.
 
     CV:
-    {MY_CV_SUMMARY}
+    {active_cv}
 
     QUESTIONS:
     {json.dumps(questions, indent=2)}
     """
     try:
-        response = client.models.generate_content(
+        cl = get_genai_client(api_key)
+        response = cl.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt,
             config=types.GenerateContentConfig(
